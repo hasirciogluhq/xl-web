@@ -9,10 +9,9 @@
 - Modern, compact xlang; the README tables match the files in the same change.
 - **Never add `Co-Authored-By` trailers or any AI attribution** to commits, PRs or files.
 - Conventional Commits, signed off (`git commit -s`). release-please sets `version.xl`, `CHANGELOG.md`, the manifest and the tags.
-- `toolchain.env` and `xlang.toml` name the same xl-fiber.
 
 ## Tests
-- `test/run.sh <xlc> <xl-std/src> <xl-fiber> <xl-color>`, all as absolute paths: a relative path to this repository makes every module exist twice.
+- `test/run.sh` with `xl` on PATH (what CI runs), or `xl test`. The tests and examples import the package by its `name` of `xlang.toml`, never as `../index`: two names make every module exist twice.
 
 ## Workarounds for xlc rc.19
 - A generic function of another module fails to compile (E0404, E0706) unless the caller imports the types of its signature: the `FiberContext` imports in `middleware.xl` and `files.xl`. Fixed in rc.20.
