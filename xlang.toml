@@ -3,4 +3,4 @@ name = "xl-web"
 description = "Web framework for xlang on xl-fiber: router, middleware, typed JSON and a multi-core server"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-fiber" = { rev = "f3699a9ea6610caf78ca7a05688dfbdbf03a66c2" }
+"github.com/hasirciogluhq/xl-fiber" = "v0.2.0"
