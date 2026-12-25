@@ -1,5 +1,5 @@
 [package]
-name = "xl-web"
+name = "github.com/hasirciogluhq/xl-web"
 description = "Web framework for xlang on xl-fiber: router, middleware, typed JSON and a multi-core server"
 root = "src"
 
