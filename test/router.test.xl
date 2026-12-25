@@ -1,0 +1,230 @@
+// Routing, groups, middleware order, what handlers may return, and the request and response helpers; without a socket.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Vec, Option, HttpStream, format, serveStream, Context
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-web/json" import jsonable
+from "github.com/hasirciogluhq/xl-web/request" import Request
+from "github.com/hasirciogluhq/xl-web/response" import Response, Problem, Cookie, BodyWriter, problem, text, json, empty, redirect, stream, events
+from "github.com/hasirciogluhq/xl-web/router" import Router, Next
+from "github.com/hasirciogluhq/xl-web/testing" import Call, get
+
+@jsonable
+class NewUser {
+    name: String
+    age: Option<i32>
+}
+
+fn show(req: *Request) -> String {
+    return format("{} id={} rest={}", req.route, req.param("id"), req.param("rest"))
+}
+
+fn paths(t: *T) {
+    local app := Router()
+    app.get("/", show)
+    app.get("/users/:id", show)
+    app.get("/users/me", show)
+    app.get("/users/:id/posts/:post", show)
+    app.get("/users/me/likes", show)
+    app.get("/files/*rest", show)
+    app.delete("/users/me", show)
+    app.get("/dir/", show)
+    expectEqStr(t, get(&app, "/").body.asStr(), "/ id= rest=")
+    expectEqStr(t, get(&app, "/users/42").body.asStr(), "/users/:id id=42 rest=")
+    expectEqStr(t, get(&app, "/users/a%20b?x=1").body.asStr(), "/users/:id id=a b rest=")
+    expectEqStr(t, get(&app, "/users/me").body.asStr(), "/users/me id= rest=")
+    expectEqStr(t, get(&app, "/users/me/likes").body.asStr(), "/users/me/likes id= rest=")
+    expectEqStr(t, get(&app, "/users/me/posts/3").body.asStr(), "/users/:id/posts/:post id=me rest=")      // back out of the fixed `me`
+    expectEqStr(t, get(&app, "/files/a/b.txt").body.asStr(), "/files/*rest id= rest=a/b.txt")
+    expectEqStr(t, get(&app, "/files/").body.asStr(), "/files/*rest id= rest=")
+    expectEq(t, get(&app, "/users/").status as i64, 404)
+    expectEq(t, get(&app, "/files").status as i64, 404)
+    expectEq(t, get(&app, "/dir").status as i64, 404)
+    expectEq(t, get(&app, "/dir/").status as i64, 200)
+    expectEq(t, get(&app, "//").status as i64, 404)
+}
+
+fn methods(t: *T) {
+    local app := Router()
+    app.get("/a/:id", show)
+    app.post("/a/b", show)
+    local head := Call("HEAD", "/a/b")
+    expectEq(t, head.send(&app).status as i64, 200)
+    local put := Call("PUT", "/a/b")
+    local r := put.send(&app)
+    expectEq(t, r.status as i64, 405)
+    expectEqStr(t, r.headers.get("allow").asStr(), "POST, GET, HEAD, OPTIONS")
+    expectEqStr(t, r.headers.get("Content-Type").asStr(), "application/problem+json")
+    local options := Call("OPTIONS", "/a/b")
+    expectEq(t, options.send(&app).status as i64, 204)
+    expectEqStr(t, get(&app, "/x").body.asStr(), "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404}")
+    app.missing(|req: *Request| text("lost", 404))
+    expectEqStr(t, get(&app, "/x").body.asStr(), "lost")
+}
+
+fn middleware(t: *T) {
+    local app := Router()
+    local log := String()
+    local seen := &log
+    local api := app.group("/api")
+    local inner := api.group("/v1")
+    inner.get("/x", move |req: *Request| -> str {
+        seen.append("h")
+        return *req.get<i64>("n").unwrap() == 7 && req.get<i32>("n").isNone() ? "seven" : "?"
+    })
+    inner.get("/", |req: *Request| "root")
+    // added after the routes and in another order than they nest
+    inner.use(move |req: *Request, next: *Next| -> Response {
+        seen.append("3")
+        return next.run(req)
+    })
+    app.use(move |req: *Request, next: *Next| -> Response {
+        seen.append("1")
+        local r := next.run(req)
+        r.headers.set("X-Seen", "yes")
+        seen.append("4")
+        return r
+    })
+    api.use(move |req: *Request, next: *Next| -> Result<Response, Problem> {
+        seen.append("2")
+        if req.header("X-Key") != "k" { return Result.Err(problem(401, "who are you?")) }
+        req.set("n", 7 as i64)
+        return Result.Ok(next.run(req))
+    })
+    local c := Call("GET", "/api/v1/x")
+    expectEq(t, c.send(&app).status as i64, 401)
+    expectEqStr(t, log.asStr(), "124")
+    log.clear()
+    c.header("x-key", "k")
+    local r := c.send(&app)
+    expectEqStr(t, r.body.asStr(), "seven")
+    expectEqStr(t, r.headers.get("X-Seen").asStr(), "yes")
+    expectEqStr(t, log.asStr(), "123h4")
+    log.clear()
+    expectEqStr(t, get(&app, "/api/none").headers.get("X-Seen").asStr(), "yes")
+    expectEqStr(t, log.asStr(), "14")
+    local root := Call("GET", "/api/v1")
+    root.header("X-Key", "k")
+    expectEqStr(t, root.send(&app).body.asStr(), "root")
+}
+
+fn create(req: *Request) -> Result<Response, Problem> {
+    local user := req.json<NewUser>()?
+    if user.name.length() == 0 { return Result.Err(problem(422, "name: is empty")) }
+    return Result.Ok(json(&user, 201))
+}
+
+fn half(req: *Request) -> Result<String, Problem> {
+    local n := req.int("n")?
+    local by := req.queryInt("by", 2)?
+    return Result.Ok(format("{}", n / by))
+}
+
+fn typed(t: *T) {
+    local app := Router()
+    app.post("/users", create)
+    app.get("/half/:n", half)
+    local c := Call("POST", "/users")
+    expectEq(t, c.send(&app).status as i64, 415)
+    c.json("{\"name\":\"Ada\"}")
+    local r := c.send(&app)
+    expectEq(t, r.status as i64, 201)
+    expectEqStr(t, r.body.asStr(), "{\"name\":\"Ada\",\"age\":null}")
+    c.body = String("{\"name\":5}")
+    r = c.send(&app)
+    expectEq(t, r.status as i64, 422)
+    expectEqStr(t, r.body.asStr(), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Entity\",\"status\":422,\"detail\":\"name: expected a string\"}")
+    c.body = String("{\"name\"")
+    expectEq(t, c.send(&app).status as i64, 400)
+    expectEqStr(t, get(&app, "/half/9").body.asStr(), "4")
+    expectEqStr(t, get(&app, "/half/9?by=3").body.asStr(), "3")
+    expectEq(t, get(&app, "/half/x").status as i64, 400)
+    expectEq(t, get(&app, "/half/9?by=x").status as i64, 400)
+}
+
+fn fields(t: *T) {
+    local app := Router()
+    app.post("/f", |req: *Request| -> String {
+        return format("{}|{}|{}|{}", &req.query("q").unwrapOr(String("-")), &req.query("none").unwrapOr(String("-")),
+            &req.form("a").unwrapOr(String("-")), &req.cookie("sid").unwrapOr(String("-")))
+    })
+    local c := Call("POST", "/f?q=a%26b+c")
+    c.header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+    c.header("Cookie", "x=1; sid=ab=c")
+    c.body = String("a=%C3%A7&b=2")
+    expectEqStr(t, c.send(&app).body.asStr(), "a&b c|-|ç|ab=c")
+}
+
+/// A client that sent everything already and keeps what it is told.
+class Tape { input: String
+    output: String }
+
+impl HttpStream for Tape {
+    fn read(self, into: *String) -> isize {
+        local n := self.input.length()
+        into.append(&self.input)
+        self.input.clear()
+        return n as isize
+    }
+    fn write(self, data: *String) -> bool {
+        self.output.append(data)
+        return true
+    }
+    fn remote(self) -> String { return String("192.0.2.7") }
+}
+
+fn answerOn(app: *void, c: *Context) { (app as *Router).answer(c, nil) }
+
+/// What the server sends for the raw request, without the Date header.
+fn exchange(app: *Router, request: str) -> String {
+    local tape := Tape()
+    tape.input = String(request)
+    tape.output = String()
+    serveStream(app as *void, answerOn, tape)
+    local out := String()
+    for line in tape.output.split("\r\n") {
+        if line.startsWith("Date: ") { continue }
+        out.append(line)
+        out.append("\n")
+    }
+    return out
+}
+
+fn wire(t: *T) {
+    local app := Router()
+    app.get("/hi", |req: *Request| text("hi"))
+    app.get("/none", |req: *Request| empty(204))
+    app.get("/go", |req: *Request| -> Response {
+        local r := redirect("/hi\r\nX-Evil: 1", 303)
+        local c := Cookie("sid", "1")
+        c.maxAge = 60
+        r.cookie(&c)
+        return r
+    })
+    app.get("/count", |req: *Request| -> Response {
+        local n := req.query("n").isSome() ? 3 : 2
+        return stream("text/plain", move |w: *BodyWriter| {
+            for i in 0..n { w.write(&format("{};", i)) }
+        })
+    })
+    app.get("/ev", |req: *Request| events(|w: *BodyWriter| { w.event("tick", &String("a\nb")) }))
+    expectEqStr(t, exchange(&app, "GET /hi HTTP/1.1\r\nHost: a\r\n\r\nHEAD /hi HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").asStr(),
+        "HTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nContent-Length: 2\nConnection: keep-alive\n\nhiHTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nContent-Length: 2\nConnection: close\n\n\n")
+    expectEqStr(t, exchange(&app, "GET /none HTTP/1.1\r\nHost: a\r\n\r\n").asStr(), "HTTP/1.1 204 No Content\nConnection: keep-alive\n\n\n")
+    expectEqStr(t, exchange(&app, "GET /go HTTP/1.1\r\nHost: a\r\n\r\n").asStr(),
+        "HTTP/1.1 303 See Other\nLocation: /hiX-Evil: 1\nSet-Cookie: sid=1; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Lax\nContent-Length: 0\nConnection: keep-alive\n\n\n")
+    expectEqStr(t, exchange(&app, "GET /count?n HTTP/1.1\r\nHost: a\r\n\r\n").asStr(),
+        "HTTP/1.1 200 OK\nContent-Type: text/plain\nTransfer-Encoding: chunked\nConnection: keep-alive\n\n2\n0;\n2\n1;\n2\n2;\n0\n\n\n")
+    expectTrue(t, exchange(&app, "GET /ev HTTP/1.1\r\nHost: a\r\n\r\n").contains("event: tick\ndata: a\ndata: b\n\n"))
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "fixed, :name and *name segments", paths)
+    test(&s, "HEAD, OPTIONS, 404 and 405", methods)
+    test(&s, "middleware of nested groups", middleware)
+    test(&s, "typed bodies and numbers", typed)
+    test(&s, "query, form and cookies", fields)
+    test(&s, "answers on the wire", wire)
+    return suiteRun(&s)
+}

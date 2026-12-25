@@ -1,0 +1,181 @@
+// One request, as handlers and middleware see it. Texts returned as `str` are views that live as long as the request.
+//
+//     local id := req.int("id")?                       // 400 when it is no number
+//     local page := req.query("page")                  // Option<String>
+//     local user := req.json<NewUser>()?               // 415, 400 or 422 with what is wrong
+from "std" import String, Vec, Option, Context, jsonValid, format, trim, split, base64Decode
+from "std/collections/result" import Result
+from "std/str/num" import toI64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "json" import Json, decode
+from "response" import Held, hold, release, Problem, problem
+
+/// A value middleware left for the handlers.
+class Note {
+    key: String
+    value: *void
+    free: fn(*void)          // also tells the type: each has its own
+
+    fn drop(self) {
+        local free := self.free
+        free(self.value)
+    }
+}
+
+export class Request {
+    c: *Context              // the exchange in std/http, for what is not here
+    ctx: *FiberContext       // see `fiber`
+    route: str               // the pattern that matched, such as "/users/:id"; "" when none did
+    names: *Vec<String>      // of the parameters of the route
+    values: Vec<str>
+    notes: Vec<*Note>
+
+    fn init(self, c: *Context, ctx: *FiberContext) {
+        self.c = c
+        self.ctx = ctx
+        self.route = ""
+        self.names = nil
+        self.values = Vec<str>()
+        self.notes = Vec<*Note>()
+    }
+
+    fn drop(self) {
+        for n in self.notes { delete *n }
+    }
+
+    fn method(self) -> str { return self.c.method }
+    /// The path, percent-decoded, without the query.
+    fn path(self) -> str { return self.c.path }
+    fn body(self) -> str { return self.c.body }
+    /// The value of a header, "" when it is not there.
+    fn header(self, name: str) -> str { return self.c.GetHeader(name) }
+    /// The address of the client, or of the proxy in between.
+    fn remote(self) -> String { return self.c.ClientIP() }
+
+    /// The FiberContext this runs on, to sleep, connect or spawn with. Nil in a test that calls the router without a server.
+    fn fiber(self) -> *FiberContext { return self.ctx }
+
+    /// The part of the path that `:name` or `*name` of the route matched; "" for another name.
+    fn param(self, name: str) -> str {
+        if self.names == nil { return "" }
+        for n, i in *self.names {
+            if n.equals(name) { return *self.values.get(i) }
+        }
+        return ""
+    }
+
+    /// `param` as a whole number, or a 400.
+    fn int(self, name: str) -> Result<i64, Problem> {
+        local out: i64 = 0
+        local digits := String(self.param(name))
+        if toI64(&digits, &out) { return Result.Ok(out) }
+        return Result.Err(problem(400, format("{} must be a whole number", name)))
+    }
+
+    /// A parameter of the query string, decoded.
+    fn query(self, name: str) -> Option<String> { return find(self.c, self.c.rawQuery, name) }
+
+    /// A number of the query string: `fallback` when it is not there, a 400 when it is no number.
+    fn queryInt(self, name: str, fallback: i64) -> Result<i64, Problem> {
+        local out: i64 = 0
+        local got := self.query(name)
+        if got.isNone() { return Result.Ok(fallback) }
+        local digits := got.unwrap()
+        if toI64(&digits, &out) { return Result.Ok(out) }
+        return Result.Err(problem(400, format("{} must be a whole number", name)))
+    }
+
+    /// A field of an HTML form, sent URL-encoded or as multipart. Uploaded files: `c.FormFile` and `c.FormFileName`.
+    fn form(self, name: str) -> Option<String> {
+        if self.mediaType().equals("multipart/form-data") {
+            local v := self.c.FormValue(name)
+            return v.len > 0 ? Option.Some(String(v)) : Option.None
+        }
+        return find(self.c, self.c.body, name)
+    }
+
+    fn cookie(self, name: str) -> Option<String> {
+        for pair in split(self.header("Cookie"), ";") {
+            local text := pair.trim()
+            local at := text.find("=")
+            if at >= 0 && text.slice(0, at as usize).equals(name) {
+                return Option.Some(text.slice(at as usize + 1, text.length() - at as usize - 1))
+            }
+        }
+        return Option.None
+    }
+
+    /// The token of `Authorization: Bearer ...` (RFC 6750).
+    fn bearer(self) -> Option<String> { return credentials(self.header("Authorization"), "bearer ") }
+
+    /// The user name and the password of `Authorization: Basic ...` (RFC 7617).
+    fn basic(self) -> Option<(String, String)> {
+        local coded := credentials(self.header("Authorization"), "basic ")
+        if coded.isNone() { return Option.None }
+        local text := coded.unwrap()
+        local plain := String()
+        plain.reserve(text.length() + 1)
+        local n := base64Decode(text.cstr(), text.length(), plain.ptr)
+        if n < 0 { return Option.None }
+        plain.len = n as usize
+        local at := plain.find(":")
+        if at < 0 { return Option.None }
+        return Option.Some((plain.slice(0, at as usize), plain.slice(at as usize + 1, plain.length() - at as usize - 1)))
+    }
+
+    /// Content-Type in lower case, without its parameters.
+    fn mediaType(self) -> String {
+        local whole := String(self.header("Content-Type"))
+        local at := whole.find(";")
+        return trim((at < 0 ? whole.clone() : whole.slice(0, at as usize)).toLowerAscii().asStr())
+    }
+
+    /// The body as a `T`: 415 when it is not sent as JSON, 400 when it is not JSON and 422 when it does not fit `T`.
+    fn json<T: Json>(self) -> Result<T, Problem> {
+        local media := self.mediaType()
+        if !media.equals("application/json") && !media.endsWith("+json") {
+            return Result.Err(problem(415, "expected Content-Type: application/json"))
+        }
+        local got := decode<T>(self.body())
+        if got.isOk() { return Result.Ok(got.unwrap()) }
+        local body := String(self.body())
+        return Result.Err(problem(jsonValid(&body) ? 422 : 400, got.unwrapErr()))
+    }
+
+    /// Leaves `value` under `key` for whoever handles the request next: `req.set("user", user)`.
+    fn set<T>(self, key: str, value: T) {
+        local n := new Note()
+        n.key = String(key)
+        n.value = hold(value)
+        n.free = release<T>
+        self.notes.push(n)
+    }
+
+    /// What `set` left under `key`; None when there is nothing, or something of another type.
+    fn get<T>(self, key: str) -> Option<*T> {
+        local free: fn(*void) = release<T>
+        for i in 0..self.notes.length() {
+            local n := *self.notes.get(self.notes.length() - 1 - i)
+            if n.key.equals(key) && n.free as usize == free as usize { return Option.Some(&(n.value as *Held<T>).f) }
+        }
+        return Option.None
+    }
+}
+
+/// What follows `scheme` (lower case, with its space) in the header value `h`.
+fn credentials(h: str, scheme: str) -> Option<String> {
+    local whole := String(h)
+    if !whole.toLowerAscii().startsWith(scheme) { return Option.None }
+    return Option.Some(whole.slice(scheme.len, whole.length() - scheme.len).trim())
+}
+
+/// The pair `name` of "a=1&b=2", decoded.
+fn find(c: *Context, pairs: str, name: str) -> Option<String> {
+    local (query, body) = (c.rawQuery, c.body)
+    c.rawQuery = pairs
+    local got := c.DefaultQuery(name, "\0")
+    local missing := got.len == 1 && got[0] == 0
+    local out := String(got)
+    c.rawQuery = query
+    return missing ? Option.None : Option.Some(out)
+}

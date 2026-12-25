@@ -1,0 +1,59 @@
+// Calls a Router without a server, for tests:
+//
+//     local c := Call("POST", "/users?notify=1")
+//     c.json("{\"name\":\"Ada\"}")
+//     local r := c.send(&app)
+//     expectEq(t, r.status, 201)
+from "std" import String, Context
+from "std/str/str" import view
+from "std/http/request" import decodePercent
+from "request" import Request
+from "response" import Response
+from "router" import Router
+
+export class Call {
+    method: String
+    target: String
+    headers: String
+    body: String
+
+    fn init(self, method: str, target: str) {
+        self.method = String(method)
+        self.target = String(target)
+        self.headers = String()
+        self.body = String()
+    }
+
+    fn header(self, name: str, value: str) {
+        self.headers.append(name)
+        self.headers.append(": ")
+        self.headers.append(value)
+        self.headers.append("\r\n")
+    }
+
+    fn json(self, body: str) {
+        self.header("Content-Type", "application/json")
+        self.body = String(body)
+    }
+
+    fn send(self, app: *Router) -> Response {
+        local target := self.target.clone()
+        local c := Context()
+        local at := target.find("?")
+        local end := at < 0 ? target.length() : at as usize
+        if at >= 0 { c.rawQuery = view(target.asStr(), end + 1, target.length() - end - 1) }
+        c.path = view(target.asStr(), 0, decodePercent(target.ptr, end))
+        c.method = self.method.asStr()
+        c.isHead = self.method.equals("HEAD")
+        c.headerBlock = self.headers.asStr()
+        c.body = self.body.asStr()
+        local req := Request(&c, nil)
+        return app.handle(&req)
+    }
+}
+
+/// `Call("GET", target).send(app)`.
+export fn get(app: *Router, target: str) -> Response {
+    local c := Call("GET", target)
+    return c.send(app)
+}

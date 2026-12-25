@@ -1,0 +1,267 @@
+// Responses. A handler returns one, or something `respond` turns into one: a `str` or `String` (text), a `Problem`, or a `Result` of those.
+//
+//     return json(&user, 201)
+//     return Result.Err(problem(404, "no such user"))       // {"type":"about:blank","title":"Not Found","status":404,"detail":...}
+//
+// A Response is a plain value until the last middleware returned it: change `status`, `headers` and `body` freely before.
+from "std" import String, Headers, Context, JsonWriter, statusText, httpDate, format
+from "std/collections/result" import Result
+from "std/str/str" import fromC, fromParts
+from "json" import Json, encode
+
+/// A closure on the heap, called through a function that knows its type.
+export class Held<F> { f: F }
+
+/// Moves `f` to the heap.
+export fn hold<F>(f: F) -> *void {
+    local h := new Held<F>()
+    __builtin_write(&h.f, f)
+    return h as *void
+}
+
+export fn release<F>(at: *void) { delete at as *Held<F> }
+
+export class Response {
+    status: i32
+    headers: Headers
+    body: String
+    // a body that is written while it is made; or nil
+    stream: *void
+    write: fn(*void, *BodyWriter)
+    free: fn(*void)
+
+    fn init(self, status: i32) {
+        self.status = status
+        self.headers = Headers()
+        self.body = String()
+        self.stream = nil
+    }
+
+    fn drop(self) {
+        if self.stream == nil { return }
+        local free := self.free
+        free(self.stream)
+    }
+
+    /// Adds a cookie (RFC 6265).
+    fn cookie(self, c: *Cookie) { self.headers.add("Set-Cookie", c.toString().asStr()) }
+}
+
+/// What a streaming body writes to.
+export class BodyWriter {
+    c: *Context
+
+    fn init(self, c: *Context) { self.c = c }
+
+    /// Sends a piece now; false when the client is gone.
+    fn write(self, piece: *String) -> bool { return self.write(piece.asStr()) }
+
+    fn write(self, piece: str) -> bool {
+        self.c.WriteChunk(piece)
+        return !self.c.broken
+    }
+
+    /// Sends a server-sent event (https://html.spec.whatwg.org/multipage/server-sent-events.html); every line of `data` is a line of it.
+    fn event(self, name: str, data: *String) -> bool {
+        local out := String()
+        if name.len > 0 { out.append(format("event: {}\n", name)) }
+        for line in data.split("\n") { out.append(format("data: {}\n", line)) }
+        out.append("\n")
+        return self.write(&out)
+    }
+}
+
+export class Cookie {
+    name: String
+    value: String
+    path: String
+    domain: String          // empty: this host only
+    maxAge: i64             // seconds; 0 deletes the cookie, < 0 lasts as long as the browser runs
+    httpOnly: bool
+    secure: bool
+    sameSite: str           // "Lax", "Strict" or "None"
+
+    /// A cookie for the whole site that scripts cannot read and that only travels over HTTPS.
+    fn init(self, name: str, value: str) {
+        self.name = String(name)
+        self.value = String(value)
+        self.path = String("/")
+        self.domain = String()
+        self.maxAge = -1
+        self.httpOnly = true
+        self.secure = true
+        self.sameSite = "Lax"
+    }
+
+    fn toString(self) -> String {
+        local out := format("{}={}", &self.name, &self.value)
+        if self.path.length() > 0 { out.append(format("; Path={}", &self.path)) }
+        if self.domain.length() > 0 { out.append(format("; Domain={}", &self.domain)) }
+        if self.maxAge >= 0 { out.append(format("; Max-Age={}", self.maxAge)) }
+        if self.httpOnly { out.append("; HttpOnly") }
+        if self.secure { out.append("; Secure") }
+        if self.sameSite.len > 0 { out.append(format("; SameSite={}", self.sameSite)) }
+        return out
+    }
+}
+
+/// An error as a client gets it: problem details (RFC 9457).
+export class Problem {
+    status: i32
+    detail: String
+
+    fn init(self, status: i32, detail: String) {
+        self.status = status
+        self.detail = detail
+    }
+}
+
+export fn problem(status: i32, detail: str) -> Problem { return Problem(status, String(detail)) }
+export fn problem(status: i32, detail: String) -> Problem { return Problem(status, detail) }
+
+// ---- making a Response ---------------------------------------------------------------------------
+
+/// `data` as the media type `contentType`.
+export fn bytes(status: i32, contentType: str, data: String) -> Response {
+    local r := Response(status)
+    r.headers.set("Content-Type", contentType)
+    r.body = data
+    return r
+}
+
+export fn text(body: String, status: i32) -> Response { return bytes(status, "text/plain; charset=utf-8", body) }
+export fn text(body: str, status: i32) -> Response { return text(String(body), status) }
+export fn text(body: String) -> Response { return text(body, 200) }
+export fn text(body: str) -> Response { return text(String(body), 200) }
+
+export fn html(body: String) -> Response { return bytes(200, "text/html; charset=utf-8", body) }
+export fn html(body: str) -> Response { return html(String(body)) }
+
+export fn json<T: Json>(v: *T, status: i32) -> Response { return bytes(status, "application/json", encode(v)) }
+export fn json<T: Json>(v: *T) -> Response { return bytes(200, "application/json", encode(v)) }
+
+/// No body: `empty(204)`.
+export fn empty(status: i32) -> Response { return Response(status) }
+
+/// Sends the client to `location`: 303 after a form, 302, 307 (same method again), 301 or 308 (for good).
+export fn redirect(location: str, status: i32) -> Response {
+    local r := Response(status)
+    r.headers.set("Location", location)
+    return r
+}
+
+/// A body that `write(w: *BodyWriter)` sends piece by piece, on the fiber of the connection, after every middleware has returned.
+/// `write` outlives the handler: make it with `move ||`.
+export fn stream<F>(contentType: str, write: F) -> Response {
+    local r := Response(200)
+    r.headers.set("Content-Type", contentType)
+    r.stream = hold(write)
+    r.write = writeHeld<F>
+    r.free = release<F>
+    return r
+}
+
+/// Server-sent events: `write` calls `w.event(...)`.
+export fn events<F>(write: F) -> Response {
+    local r := stream("text/event-stream", write)
+    r.headers.set("Cache-Control", "no-store")
+    return r
+}
+
+fn writeHeld<F>(at: *void, w: *BodyWriter) {
+    local f := at as *F                 // the only field of a Held
+    (*f)(w)
+}
+
+// ---- what a handler may return -------------------------------------------------------------------
+
+export fn respond(r: Response) -> Response { return r }
+export fn respond(body: String) -> Response { return text(body) }
+export fn respond(body: str) -> Response { return text(body) }
+
+export fn respond(p: Problem) -> Response {
+    local w := JsonWriter()
+    w.beginObject()
+    w.key("type")
+    w.valueString("about:blank")
+    w.key("title")
+    w.valueString(reason(p.status))
+    w.key("status")
+    w.valueInt(p.status as i64)
+    if p.detail.length() > 0 {
+        w.key("detail")
+        w.valueString(p.detail.asStr())
+    }
+    w.endObject()
+    return bytes(p.status, "application/problem+json", w.out.clone())
+}
+
+export fn respond(r: Result<Response, Problem>) -> Response {
+    switch r {
+        case Result.Ok(ok) { return ok }
+        case Result.Err(p) { return respond(p) }
+    }
+}
+
+export fn respond(r: Result<String, Problem>) -> Response {
+    switch r {
+        case Result.Ok(body) { return text(body) }
+        case Result.Err(p) { return respond(p) }
+    }
+}
+
+// ---- sending -------------------------------------------------------------------------------------
+
+export fn reason(status: i32) -> str {
+    if status == 100 { return "Continue" }
+    if status == 418 { return "I'm a teapot" }
+    if status == 451 { return "Unavailable For Legal Reasons" }
+    return fromC(statusText(status))
+}
+
+/// `value` without the bytes that would end a header line and start another (response splitting).
+fn headerText(out: *String, value: *String) {
+    for i in 0..value.length() {
+        local c := value.at(i)
+        if c != b'\r' && c != b'\n' && c != 0 { out.push(c) }
+    }
+}
+
+/// Writes `r` to the connection of `c`: the whole answer of one exchange.
+export fn send(r: *Response, c: *Context) {
+    if c.responded { return }
+    local bare := r.status == 204 || r.status == 304 || r.status < 200           // these have no body and no length (RFC 9110 section 8.6)
+    c.out.append(format("HTTP/1.1 {} {}\r\nDate: ", r.status, reason(r.status)))
+    local date: [u8; 40] = [0; 40]
+    c.out.append(fromParts(&date[0], httpDate(&date[0])))
+    c.out.append("\r\n")
+    for h in r.headers.items {
+        if h.name.equalsIgnoreCase("content-length") || h.name.equalsIgnoreCase("connection") || h.name.equalsIgnoreCase("transfer-encoding") { continue }
+        headerText(&c.out, &h.name)
+        c.out.append(": ")
+        headerText(&c.out, &h.value)
+        c.out.append("\r\n")
+    }
+    local streaming := r.stream != nil && !bare
+    if streaming {
+        c.out.append("Transfer-Encoding: chunked\r\n")
+    } else if !bare {
+        c.out.append(format("Content-Length: {}\r\n", r.body.length() as u64))
+    }
+    c.writeConnection()
+    c.responded = true
+    c.statusCode = r.status
+    if !streaming {
+        if !bare && !c.isHead { c.out.append(&r.body) }
+        c.flush()
+        return
+    }
+    c.flush()
+    c.streaming = true
+    if !c.isHead {
+        local w := BodyWriter(c)
+        local write := r.write
+        write(r.stream, &w)
+    }
+    c.EndStream()
+}
