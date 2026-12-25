@@ -1,6 +1,6 @@
 // The middleware and the file handler, without a socket.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, panic, gunzip, format
+from "std" import String, panic, gunzip, format, Context, HttpStream
 from "std/io" import fsWrite, fsRemove
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, RateLimit, Timeout, Files, text, html, bytes
 from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders, compress
@@ -145,9 +145,94 @@ fn files(t: *T) {
     }
 }
 
+fn asked(app: *Router, name: str, value: str) -> Response {
+    local c := Call("GET", "/s/xl-web-range.txt")
+    c.header(name, value)
+    return c.send(app)
+}
+
+fn partial(t: *T) {
+    local app := Router()
+    app.get("/s/*path", Files("."))
+    expectTrue(t, fsWrite("xl-web-range.txt", "abc"))
+    local whole := get(&app, "/s/xl-web-range.txt")
+    expectEq(t, whole.status as i64, 200)
+    expectEqStr(t, whole.body.asStr(), "abc")
+    expectEqStr(t, whole.headers.get("Accept-Ranges").asStr(), "bytes")
+    local tag := whole.headers.get("ETag")
+    local modified := whole.headers.get("Last-Modified")
+    local weak := format("W/{}", &tag)
+    expectEq(t, asked(&app, "If-None-Match", tag.asStr()).status as i64, 304)
+    expectEq(t, asked(&app, "If-None-Match", weak.asStr()).status as i64, 304)
+    expectEq(t, asked(&app, "If-None-Match", "\"other\", *").status as i64, 304)
+    expectEq(t, asked(&app, "If-None-Match", "\"other\"").status as i64, 200)
+    expectEq(t, asked(&app, "If-Modified-Since", modified.asStr()).status as i64, 304)
+    expectEq(t, asked(&app, "If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT").status as i64, 200)
+    expectEq(t, asked(&app, "If-Modified-Since", "garbage").status as i64, 200)
+    local tail := asked(&app, "Range", "bytes=1-")
+    expectEq(t, tail.status as i64, 206)
+    expectEqStr(t, tail.body.asStr(), "bc")
+    expectEqStr(t, tail.headers.get("Content-Range").asStr(), "bytes 1-2/3")
+    expectEqStr(t, asked(&app, "Range", "bytes=-2").body.asStr(), "bc")
+    expectEqStr(t, asked(&app, "Range", "bytes=0-0").body.asStr(), "a")
+    local gone := asked(&app, "Range", "bytes=5-")
+    expectEq(t, gone.status as i64, 416)
+    expectEqStr(t, gone.headers.get("Content-Range").asStr(), "bytes */3")
+    expectEq(t, asked(&app, "Range", "bytes=0-0,2-2").status as i64, 200)
+    expectEq(t, asked(&app, "Range", "bytes=2-1").status as i64, 200)
+    expectEq(t, asked(&app, "Range", "bytes=x").status as i64, 200)
+    local c := Call("GET", "/s/xl-web-range.txt")
+    c.header("Range", "bytes=1-")
+    c.header("If-Range", "\"other\"")
+    expectEq(t, c.send(&app).status as i64, 200)
+    local matching := Call("GET", "/s/xl-web-range.txt")
+    matching.header("Range", "bytes=1-")
+    matching.header("If-Range", tag.asStr())
+    expectEq(t, matching.send(&app).status as i64, 206)
+    expectTrue(t, fsRemove("xl-web-range.txt"))
+}
+
+/// A client without a socket: a connection whose address is `addr`, and no bytes.
+class Peer {
+    addr: String
+
+    fn init(self, addr: str) { self.addr = String(addr) }
+}
+
+impl HttpStream for Peer {
+    fn read(self, into: *String) -> isize { return 0 }
+
+    fn write(self, data: *String) -> bool { return true }
+
+    fn remote(self) -> String { return self.addr.clone() }
+}
+
+fn answerFrom(app: *Router, addr: str) -> i32 {
+    local peer := Peer(addr)
+    local c := Context(&peer)
+    c.method = "GET"
+    c.path = "/x"
+    local req := Request(&c, nil)
+    return app.handle(&req).status
+}
+
+fn clientBound(t: *T) {
+    local app := Router()
+    local limit := RateLimit(1, 60)
+    limit.clients = 1
+    app.use(limit)
+    app.get("/x", |req: *Request| "x")
+    expectEq(t, answerFrom(&app, "10.0.0.1") as i64, 200)
+    expectEq(t, answerFrom(&app, "10.0.0.1") as i64, 429)
+    expectEq(t, answerFrom(&app, "10.0.0.2") as i64, 200)             // beyond the bound: shares the count of ""
+    expectEq(t, answerFrom(&app, "10.0.0.3") as i64, 429)
+    expectEq(t, answerFrom(&app, "10.0.0.1") as i64, 429)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
+    test(&s, "RateLimit bounds its clients", clientBound)
     test(&s, "Cors", cors)
     test(&s, "recover and secureHeaders", failing)
     test(&s, "requestId and logger", ids)
@@ -155,5 +240,6 @@ fn files(t: *T) {
     test(&s, "BodyLimit, RateLimit and Timeout", limits)
     test(&s, "basic and bearer credentials", credentials)
     test(&s, "Files stays in its directory", files)
+    test(&s, "Files: validators, ranges and If-Range", partial)
     return suiteRun(&s)
 }

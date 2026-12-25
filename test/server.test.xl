@@ -1,10 +1,11 @@
 // The server: requests over sockets on several threads, timeouts, streams and stopping.
-from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
 from "std" import String, Result, Client, Response, format, threadStart, threadJoin, Thread
 from "std/http" import HttpError
+from "std/io" import fsWrite, fsRemove
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
-from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Timeout, BodyWriter, stream
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Timeout, BodyWriter, Files, stream
 
 global current: *Server
 global hits: i64 = 0
@@ -98,10 +99,130 @@ fn taken(t: *T) {
     expectEq(t, server.run() as i64, 1)
 }
 
+global fileServer: *Server
+global fileChecks: *T
+global filePort: u16
+global fileClient: Thread
+
+/// The whole answer to `request`, headers and body, read until the server closes the connection.
+fn fetch(ctx: *FiberContext, request: str) -> String {
+    local c := connectTcp(ctx, String("127.0.0.1"), filePort).unwrap()
+    c.write(String(request))
+    local all := String()
+    c.readAll(&all)
+    return all
+}
+
+fn fetches(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t) = (&ctx, fileChecks)
+    ctx.spawn(move || {
+        local whole := fetch(rt, "GET /files/xl-web-socket.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        expectTrue(t, whole.contains("HTTP/1.1 200 OK\r\n"))
+        expectTrue(t, whole.contains("Content-Length: 6\r\n"))
+        expectFalse(t, whole.contains("Transfer-Encoding"))
+        expectTrue(t, whole.endsWith("\r\n\r\nabcdef"))
+        local part := fetch(rt, "GET /files/xl-web-socket.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=2-3\r\nConnection: close\r\n\r\n")
+        expectTrue(t, part.contains("HTTP/1.1 206 Partial Content\r\n"))
+        expectTrue(t, part.contains("Content-Range: bytes 2-3/6\r\n"))
+        expectTrue(t, part.endsWith("\r\n\r\ncd"))
+        local head := fetch(rt, "HEAD /files/xl-web-socket.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        expectTrue(t, head.contains("Content-Length: 6\r\n"))
+        expectTrue(t, head.endsWith("\r\n\r\n"))
+        local gone := fetch(rt, "GET /files/xl-web-socket.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=9-\r\nConnection: close\r\n\r\n")
+        expectTrue(t, gone.contains("416 Range Not Satisfiable\r\n"))
+        expectTrue(t, gone.contains("Content-Range: bytes */6\r\n"))
+        local fixed := fetch(rt, "GET /fixed HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        expectTrue(t, fixed.contains("Content-Length: 3\r\n"))
+        expectTrue(t, fixed.endsWith("\r\n\r\nabc"))
+        fileServer.stop()
+    })
+    ctx.run()
+}
+
+fn files(t: *T) {
+    fileChecks = t
+    expectTrue(t, fsWrite("xl-web-socket.txt", "abcdef"))
+    local app := Router()
+    app.get("/files/*path", Files("."))
+    app.get("/fixed", |req: *Request| {
+        local r := stream("text/plain", move |w: *BodyWriter| {
+            w.write("ab")
+            w.write("c")
+        })
+        r.length = 3
+        return r
+    })
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 2
+    fileServer = &server as usize as *Server
+    server.onListen = fn(s: *Server) {
+        filePort = s.port
+        fileClient = threadStart(fetches, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(fileClient)
+    expectTrue(t, fsRemove("xl-web-socket.txt"))
+}
+
+global drainServer: *Server
+global drainChecks: *T
+global drainClient: Thread
+
+fn drains(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t) = (&ctx, drainChecks)
+    ctx.spawn(move || {
+        expectTrue(t, fetch(rt, "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").endsWith("\r\n\r\nslow done"))
+    })
+    ctx.spawn(move || {
+        rt.sleepFor(100)                    // the request is under way: its handler sleeps 300 ms
+        drainServer.stop()
+    })
+    ctx.run()
+}
+
+/// `stop` while a request is under way: the request is answered in full (within `graceMs`) and `run` returns.
+fn drain(t: *T) {
+    drainChecks = t
+    local app := Router()
+    app.get("/slow", |req: *Request| -> str {
+        req.fiber().sleepFor(300)
+        return "slow done"
+    })
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    drainServer = &server as usize as *Server
+    server.onListen = fn(s: *Server) {
+        filePort = s.port
+        drainClient = threadStart(drains, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(drainClient)
+}
+
+/// `stop` before `run`, and twice: `run` returns at once and nothing listens.
+fn stopEarly(t: *T) {
+    local app := Router()
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.stop()
+    server.stop()
+    expectEq(t, server.run() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
     test(&s, "a server from its start to its end", whole)
     test(&s, "an address that cannot be listened on", taken)
+    test(&s, "files and streams over sockets", files)
+    test(&s, "stop before run and twice", stopEarly)
+    test(&s, "stop while a request is under way", drain)
     return suiteRun(&s)
 }

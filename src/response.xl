@@ -29,12 +29,15 @@ export class Response {
     stream: *void
     write: fn(*void, *BodyWriter)
     free: fn(*void)
+    // the exact size of a `stream` (set it when the stream writes that many bytes): sent with Content-Length, without chunks; -1 for chunks
+    length: i64
 
     fn init(self, status: i32) {
         self.status = status
         self.headers = Headers()
         self.body = String()
         self.stream = nil
+        self.length = -1
     }
 
     fn drop(self) {
@@ -50,14 +53,23 @@ export class Response {
 /// What a streaming body writes to.
 export class BodyWriter {
     c: *Context
+    fixed: bool                 // the body has a Content-Length: the pieces are sent as they are
 
-    fn init(self, c: *Context) { self.c = c }
+    fn init(self, c: *Context) {
+        self.c = c
+        self.fixed = false
+    }
 
     /// Sends a piece now; false when the client is gone.
     fn write(self, piece: *String) -> bool { return self.write(piece.asStr()) }
 
     fn write(self, piece: str) -> bool {
-        self.c.WriteChunk(piece)
+        if self.fixed {
+            self.c.out.append(piece)
+            self.c.flush()
+        } else {
+            self.c.WriteChunk(piece)
+        }
         return !self.c.broken
     }
 
@@ -215,6 +227,7 @@ export fn respond(r: Result<String, Problem>) -> Response {
 export fn reason(status: i32) -> str {
     if status == 100 { return "Continue" }
     if status == 418 { return "I'm a teapot" }
+    if status == 416 { return "Range Not Satisfiable" }
     if status == 451 { return "Unavailable For Legal Reasons" }
     return fromC(statusText(status))
 }
@@ -242,15 +255,28 @@ export fn send(r: *Response, c: *Context) {
         headerText(&c.out, &h.value)
         c.out.append("\r\n")
     }
-    local streaming := r.stream != nil && !bare
+    local streaming := r.stream != nil && !bare && r.length < 0
+    local sized := r.stream != nil && !bare && r.length >= 0
     if streaming {
         c.out.append("Transfer-Encoding: chunked\r\n")
+    } else if sized {
+        c.out.append(format("Content-Length: {}\r\n", r.length as u64))
     } else if !bare {
         c.out.append(format("Content-Length: {}\r\n", r.body.length() as u64))
     }
     c.writeConnection()
     c.responded = true
     c.statusCode = r.status
+    if sized {
+        c.flush()
+        if !c.isHead {
+            local w := BodyWriter(c)
+            w.fixed = true
+            local write := r.write
+            write(r.stream, &w)
+        }
+        return
+    }
     if !streaming {
         if !bare && !c.isHead { c.out.append(&r.body) }
         c.flush()

@@ -94,9 +94,12 @@ whether it was added before or after them.
 | `Cors(origins)` | Cross-origin requests and their preflights |
 | `Timeout(ms)` | 503 when the waits of a handler take too long |
 | `BodyLimit(max)` | 413 for a larger body |
-| `RateLimit(max, seconds)` | 429 for a client address that asks too often |
+| `RateLimit(max, seconds)` | 429 for a client address that asks too often; at most 10000 addresses have a count of their own in a window (`clients`), the others share one |
 
-`Files("public")` is a handler for a `*path` route: static files with their media type, `ETag` and `index.html`.
+`Files("public")` is a handler for a `*path` route: static files with their media type, `index.html`, `ETag` and `Last-Modified` from the
+size and the time (not the content), `If-None-Match`, `If-Modified-Since`, `HEAD`, one `Range` with `If-Range` (206, 416) and
+`Accept-Ranges`. A file is read in chunks while it is sent, so its size does not matter. A `Response` from `stream` whose `length` is
+set is sent with `Content-Length` and without chunks; `Files` uses it.
 
 ## Server
 
@@ -108,7 +111,7 @@ return server.run()
 ```
 
 It has one thread for each CPU (`threads`) and one fiber for each connection. `timeoutMs` bounds each wait on a client,
-`maxConnections` the connections of a thread. `stop()`, from any thread or handler, ends idle connections at once and gives requests
+`maxConnections` the connections of a thread. `stop()`, from any thread or handler, also before `run` listens and more than once, ends idle connections at once and gives requests
 under way `graceMs`. `onListen` is called when connections are accepted.
 
 Handlers run on several threads at the same time: protect what they share with a `Mutex`, as `examples/todos.xl` does. Work that
@@ -130,7 +133,6 @@ expectEq(t, call.send(&app).status, 201)
 - There is no HTTPS yet: put a proxy in front.
 - WebSocket and databases are packages of their own.
 - `%2F` in a path is a `/` before routes are matched.
-- A static file is read as a whole for each request.
 - Without `recover` a panic in a handler ends the program.
 - A handler or layer object must not own a `String`, `Vec` or the like, because it is copied for each request. Keep a pointer to it,
   as the closures of `examples/todos.xl` do. Adding one panics at the start of the program.
