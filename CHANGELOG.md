@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-web/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* stop on Ctrl+C and SIGTERM ([#7](https://github.com/hasirciogluhq/xl-web/issues/7)) ([4cf7254](https://github.com/hasirciogluhq/xl-web/commit/4cf7254e59a3eebec7624d2a0658744d2ca5a30b))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-web/compare/v0.1.1...v0.2.0) (2026-12-25)
 
 
