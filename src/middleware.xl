@@ -169,20 +169,22 @@ export class BodyLimit {
 }
 
 /// Answers 429 to a client address after `max` requests in a window of `seconds`. Behind a proxy every client has the address of the proxy.
-/// The counts are kept until the program ends.
+/// The window keeps a count for at most `clients` addresses (10000 at first); the others share one count, so the memory is bounded.
 export class RateLimit {
     max: i64
     seconds: i64
+    clients: i64                // most addresses with a count of their own in a window
     window: *Window
 
     fn init(self, max: i64, seconds: i64) {
         self.max = max
         self.seconds = seconds
+        self.clients = 10000
         self.window = new Window()
     }
 
     fn ()(self, req: *Request, next: *Next) -> Response {
-        local (count, wait) = self.window.count(req.remote(), self.seconds)
+        local (count, wait) = self.window.count(req.remote(), self.seconds, self.clients)
         if count <= self.max { return next.run(req) }
         local r := respond(problem(429, ""))
         r.headers.set("Retry-After", &format("{}", wait))
@@ -201,17 +203,20 @@ class Window {
         self.end = 0
     }
 
-    /// Counts a request of `who`: how many that makes, and the seconds until the window closes.
-    fn count(self, who: String, seconds: i64) -> (i64, i64) {
+    /// Counts a request of `who`: how many that makes, and the seconds until the window closes. A new address beyond `clients` counts
+    /// under the empty name, which is shared.
+    fn count(self, who: String, seconds: i64, clients: i64) -> (i64, i64) {
         local now := sysClockNanos() / 1000000000
         mutexLock(&self.lock)
         if now >= self.end {
             self.counts.clear()
             self.end = now + seconds
         }
-        local before := self.counts.get(who.clone())
+        local key := who
+        if self.counts.get(key.clone()).isNone() && self.counts.length() as i64 >= clients { key = String() }
+        local before := self.counts.get(key.clone())
         local n: i64 = before.isSome() ? *before.unwrap() + 1 : 1
-        self.counts.put(who, n)
+        self.counts.put(key, n)
         local wait := self.end - now
         mutexUnlock(&self.lock)
         return (n, wait)

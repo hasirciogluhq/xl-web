@@ -97,22 +97,48 @@ export class Server {
         local late := self.stopping
         if !late { self.posts.push(post) }
         mutexUnlock(&self.lock)
-        if !late { http.serve(&listener) }
+        if !late {
+            http.serve(&listener)           // also returns when interrupted, not only closed
+            self.forget(&http)
+        }
+    }
+
+    /// Takes the post of `http` out of the list. After it, `closePost` finds nothing and does not touch the frame of `work`.
+    fn forget(self, http: *HttpServer) {
+        mutexLock(&self.lock)
+        for i in 0..self.posts.length() {
+            if (*self.posts.get(i)).http == http {
+                local gone := self.posts.swapRemove(i)
+                break
+            }
+        }
+        mutexUnlock(&self.lock)
+    }
+
+    /// Runs on the fiber of a worker, posted by `stop`: closes its listener, unless `work` has returned already.
+    fn closePost(self, listener: *TcpListener, http: *HttpServer, grace: i64) {
+        mutexLock(&self.lock)
+        local listening := false
+        for p in self.posts {
+            if p.http == http { listening = true }
+        }
+        if listening {
+            http.timeoutMs = grace              // what `serve` waits for after a close
+            listener.close()
+        }
+        mutexUnlock(&self.lock)
     }
 
     /// Ends `run`: no new connections, idle ones end at once, requests under way have `graceMs` to finish. From any thread, also from a
-    /// handler; a second call does nothing.
+    /// handler and before `run` listens; a second call does nothing.
     fn stop(self) {
         mutexLock(&self.lock)
         if !self.stopping {
             self.stopping = true
             local grace := self.graceMs
             for p in self.posts {
-                local (listener, http) = (p.listener, p.http)
-                p.ctx.postRemote(move || {
-                    http.timeoutMs = grace              // what `serve` waits for after a close
-                    listener.close()
-                })
+                local (me, listener, http) = (self, p.listener, p.http)
+                p.ctx.postRemote(move || { me.closePost(listener, http, grace) })
             }
         }
         mutexUnlock(&self.lock)
