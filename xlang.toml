@@ -5,3 +5,4 @@ root = "src"
 
 [dependencies]
 "github.com/hasirciogluhq/xl-fiber" = "v0.2.1"
+"github.com/hasirciogluhq/xl-signal" = "v0.1.0"

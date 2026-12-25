@@ -111,8 +111,12 @@ return server.run()
 ```
 
 It has one thread for each CPU (`threads`) and one fiber for each connection. `timeoutMs` bounds each wait on a client,
-`maxConnections` the connections of a thread. `stop()`, from any thread or handler, also before `run` listens and more than once, ends idle connections at once and gives requests
-under way `graceMs`. `onListen` is called when connections are accepted.
+`maxConnections` the connections of a thread. `onListen` is called when connections are accepted.
+
+`stop()`, from any thread or handler, also before `run` listens and more than once, ends idle connections at once and gives requests
+under way `graceMs`; then `run` returns. Ctrl+C and `SIGTERM` do the same, and a second one ends the program at once
+([xl-signal](https://github.com/hasirciogluhq/xl-signal)). `signals = false` leaves them to the program. Windows ends a program whose
+console window is closed without waiting for the requests.
 
 Handlers run on several threads at the same time: protect what they share with a `Mutex`, as `examples/todos.xl` does. Work that
 computes or blocks for long goes through `blocking(req.fiber(), f)` of xl-fiber.

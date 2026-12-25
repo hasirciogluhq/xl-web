@@ -5,6 +5,7 @@ from "std/http" import HttpError
 from "std/io" import fsWrite, fsRemove
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
+from "github.com/hasirciogluhq/xl-signal" import Event, Outcome, signalOf, deliver
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Timeout, BodyWriter, Files, stream
 
 global current: *Server
@@ -216,6 +217,29 @@ fn stopEarly(t: *T) {
     expectEq(t, server.run() as i64, 0)
 }
 
+/// A signal ends `run` as `stop` does; without `signals` the server takes none.
+fn signalled(t: *T) {
+    local app := Router()
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 2
+    server.onListen = fn(s: *Server) {
+        switch signalOf(Event.Terminate) {
+            case Outcome.Ok(sig) { deliver(sig) }
+            case Outcome.Err(e) { switch signalOf(Event.Interrupt) { case Outcome.Ok(sig) { deliver(sig) } default { } } }
+        }
+    }
+    expectEq(t, server.run() as i64, 0)
+
+    local plain := Server(&app)
+    plain.host = "127.0.0.1"
+    plain.port = 0
+    plain.signals = false
+    plain.onListen = fn(s: *Server) { s.stop() }
+    expectEq(t, plain.run() as i64, 0)
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
@@ -224,5 +248,6 @@ fn stopEarly(t: *T) {
     test(&s, "files and streams over sockets", files)
     test(&s, "stop before run and twice", stopEarly)
     test(&s, "stop while a request is under way", drain)
+    test(&s, "a signal ends run", signalled)
     return suiteRun(&s)
 }

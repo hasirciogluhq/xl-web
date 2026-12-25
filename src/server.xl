@@ -11,7 +11,8 @@
 //
 // A handler runs on the fiber of its connection. One that sleeps, connects or waits through `req.fiber()` holds up nobody; one that
 // computes or blocks for long holds up the other connections of its thread, see `blocking` in xl-fiber.
-from "std" import String, Vec, Result, Context, Mutex, mutexLock, mutexUnlock, println, eprintln
+from "std" import String, Vec, Result, Context, Mutex, mutexLock, mutexUnlock, println, eprintln, threadStart, threadJoin, threadValid
+from "github.com/hasirciogluhq/xl-signal" import Outcome, Shutdown, shutdown
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
 from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
 from "github.com/hasirciogluhq/xl-fiber/net" import TcpListener, listenTcp
@@ -27,6 +28,24 @@ class Post {
     http: *HttpServer
 }
 
+/// What the thread that waits for a signal works with; on the stack of `run`.
+class Watch {
+    server: *Server
+    asked: *Shutdown
+    ended: i32                  // set once `run` needs no signal any more
+}
+
+/// Stops the server at the first signal. It looks at `ended` ten times a second.
+fn watch(p: *void) {
+    local w := p as *Watch
+    while __builtin_atomicLoad(&w.ended, MemoryOrder.acquire) == 0 {
+        if w.asked.wait(100) {
+            w.server.stop()
+            return
+        }
+    }
+}
+
 export class Server {
     app: *Router
     host: str                   // an IP address; "::" is every interface, IPv6 and IPv4
@@ -35,6 +54,7 @@ export class Server {
     timeoutMs: i64              // for each wait on a client: the next request, more of it, room to send
     graceMs: i64                // for the requests under way after `stop`
     maxConnections: usize       // of each thread; more clients wait in the queue of the socket
+    signals: bool               // Ctrl+C and SIGTERM call `stop`, a second one ends the program at once; false leaves them to you
     onListen: fn(*Server)       // called when connections are accepted; it prints the address unless you set it
 
     lock: Mutex
@@ -49,12 +69,13 @@ export class Server {
         self.timeoutMs = 60000
         self.graceMs = 10000
         self.maxConnections = 10000
+        self.signals = true
         self.onListen = announce
         self.posts = Vec<Post>()
         self.stopping = false
     }
 
-    /// Serves until `stop`; the calling thread waits. 0, or 1 when the address cannot be listened on.
+    /// Serves until `stop` or a signal; the calling thread waits. 0, or 1 when the address cannot be listened on.
     fn run(self) -> i32 {
         local main := FiberContext()
         local got := self.listen(&main)
@@ -64,15 +85,37 @@ export class Server {
         }
         local listener := got.unwrap()
         self.port = listener.port()
+        if self.signals {
+            local taken := shutdown()
+            switch taken {
+                case Outcome.Ok(asked) {
+                    local w := Watch()
+                    w.server = self
+                    w.asked = &asked
+                    w.ended = 0
+                    local thread := threadStart(watch, &w as *void)
+                    self.serveOn(&listener)
+                    __builtin_atomicStore(&w.ended, 1, MemoryOrder.release)
+                    if threadValid(thread) { threadJoin(thread) }
+                    return 0
+                }
+                case Outcome.Err(e) { }         // no signals to take here: serve without them
+            }
+        }
+        self.serveOn(&listener)
+        return 0
+    }
+
+    /// Serves on every thread until `stop`.
+    fn serveOn(self, l: *TcpListener) {
         local rt := Runtime(self.threads)
-        local (me, l) = (self, &listener)
+        local me := self
         for i in 0..rt.threadCount() {
             rt.spawnOn(i, move |ctx: *FiberContext| { me.work(ctx, l) })
         }
         local ready := self.onListen
         ready(self)
         rt.wait()
-        return 0
     }
 
     fn listen(self, main: *FiberContext) -> Result<TcpListener, i32> {
