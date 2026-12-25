@@ -20,7 +20,7 @@
   "packages": {
     ".": {
       "package-name": "xl-web",
-      "extra-files": ["version.xl"]
+      "extra-files": ["src/version.xl"]
     }
   }
 }

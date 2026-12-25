@@ -1,7 +1,7 @@
 # xl-web — notes for Claude
 
 ## What this repo is
-- A web framework for xlang on `xl-fiber` and `std/http`. The package root is the repository root, `index.xl` its entry. No `@entry` outside `examples/` and `test/`.
+- A web framework for xlang on `xl-fiber` and `std/http`. The package root is `src/`, `src/index.xl` its entry. No `@entry` outside `examples/` and `test/`.
 - HTTP parsing and writing belong to `std/http`, connections and threads to `xl-fiber`; do not repeat them here. Database drivers and WebSocket are packages of their own.
 
 ## Rules
