@@ -1,0 +1,94 @@
+// Typed JSON: the types of std, `@jsonable` on classes, structs, generics and enums, and what a wrong text is told.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Vec, Option, HashMap
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-web/json" import jsonable, Json, RawJson, encode, decode
+
+@jsonable
+enum Role { Admin
+    Guest }
+
+@jsonable
+struct Point {
+    x: i32
+    y: f64
+}
+
+@jsonable
+class User {
+    @rename("user_name") name: String
+    age: u8
+    role: Role
+    at: Point
+    email: Option<String>
+    @optional tags: Vec<String>
+    @skip hits: i64
+}
+
+@jsonable
+class Page<T> {
+    items: Vec<T>
+    next: Option<i64>
+}
+
+fn wrong<X: Json>(text: str) -> String {
+    local r := decode<X>(text)
+    return r.isErr() ? r.unwrapErr() : String("no error")
+}
+
+fn plainTypes(t: *T) {
+    expectEq(t, decode<i64>("-9223372036854775808").unwrap(), -9223372036854775807 - 1)
+    expectEqStr(t, encode(&decode<i64>("-9223372036854775808").unwrap()).asStr(), "-9223372036854775808")
+    expectEqStr(t, encode(&decode<u64>("18446744073709551615").unwrap()).asStr(), "18446744073709551615")
+    expectEqStr(t, encode(&decode<f64>("-1.5e3").unwrap()).asStr(), "-1500.0")
+    expectEqStr(t, encode(&decode<bool>(" true ").unwrap()).asStr(), "true")
+    expectEqStr(t, encode(&decode<String>("\"a\\n\\u00e7\\\"\"").unwrap()).asStr(), "\"a\\nç\\\"\"")
+    expectEqStr(t, encode(&decode<Vec<Vec<i32>>>("[[1,2],[],[3]]").unwrap()).asStr(), "[[1,2],[],[3]]")
+    expectEqStr(t, encode(&decode<Option<i32>>("null").unwrap()).asStr(), "null")
+    expectEqStr(t, encode(&decode<HashMap<String, i32>>("{\"a\":1}").unwrap()).asStr(), "{\"a\":1}")
+    expectEqStr(t, encode(&decode<Vec<RawJson>>("[{\"a\": [1]}, 2]").unwrap()).asStr(), "[{\"a\": [1]},2]")
+}
+
+fn objects(t: *T) {
+    local u := decode<User>("{\"age\":7,\"extra\":{\"a\":[1,2]},\"user_name\":\"Ada\",\"role\":\"Guest\",\"at\":{\"y\":2,\"x\":-1}}").unwrap()
+    expectEqStr(t, u.name.asStr(), "Ada")
+    expectEq(t, u.age as i64, 7)
+    expectTrue(t, u.role == Role.Guest)
+    expectTrue(t, u.email.isNone())
+    expectEq(t, u.hits, 0)
+    u.tags.push(String("x"))
+    u.email = Option.Some(String("a@b"))
+    expectEqStr(t, encode(&u).asStr(),
+        "{\"user_name\":\"Ada\",\"age\":7,\"role\":\"Guest\",\"at\":{\"x\":-1,\"y\":2.0},\"email\":\"a@b\",\"tags\":[\"x\"]}")
+    local p := decode<Page<Point>>("{\"items\":[{\"x\":1,\"y\":0.5}]}").unwrap()
+    expectEqStr(t, encode(&p).asStr(), "{\"items\":[{\"x\":1,\"y\":0.5}],\"next\":null}")
+}
+
+fn failures(t: *T) {
+    expectEqStr(t, wrong<User>("{}").asStr(), "user_name: is required")
+    expectEqStr(t, wrong<User>("{\"at\":{\"x\":1.5}}").asStr(), "at.x: expected a whole number")
+    expectEqStr(t, wrong<User>("{\"at\":{\"x\":1}}").asStr(), "at.y: is required")
+    expectEqStr(t, wrong<User>("{\"age\":256}").asStr(), "age: number out of range")
+    expectEqStr(t, wrong<User>("{\"role\":\"Boss\"}").asStr(), "role: expected one of Admin, Guest")
+    expectEqStr(t, wrong<Page<Point>>("{\"items\":[{\"x\":1,\"y\":1},{\"x\":\"1\"}]}").asStr(), "items[1].x: expected a number")
+    expectEqStr(t, wrong<i32>("1 2").asStr(), "unexpected text after the value")
+    expectEqStr(t, wrong<i32>("").asStr(), "expected a number")
+    expectEqStr(t, wrong<i32>("01").asStr(), "unexpected text after the value")
+    expectEqStr(t, wrong<Vec<i32>>("[1 2]").asStr(), "expected a comma or the end")
+    expectEqStr(t, wrong<Vec<i32>>("[1,]").asStr(), "[1]: expected a number")
+    expectEqStr(t, wrong<Vec<i32>>("[1").asStr(), "expected a comma or the end")
+    expectEqStr(t, wrong<User>("{\"age\":7,}").asStr(), "expected a member name")
+    expectEqStr(t, wrong<User>("{\"zzz\":nope}").asStr(), "not valid JSON")
+    expectEqStr(t, wrong<String>("\"a").asStr(), "not valid JSON")
+    local deep := String("[").repeat(100000)
+    expectEqStr(t, wrong<RawJson>(deep.asStr()).asStr(), "not valid JSON")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "numbers, text, lists and maps go both ways", plainTypes)
+    test(&s, "@jsonable on classes, structs, enums and generics", objects)
+    test(&s, "a failure says what and where", failures)
+    return suiteRun(&s)
+}
