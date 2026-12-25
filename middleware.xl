@@ -1,0 +1,219 @@
+// Middleware for `Router.use`: functions (`app.use(logger)`) and objects with settings (`app.use(Timeout(5000))`). The usual order, from the
+// outside in: requestId, logger, recover, Cors, RateLimit, Timeout, compress.
+from "std" import String, HashMap, Mutex, mutexLock, mutexUnlock, format, split, println, eprintln, gzip, nanoid
+from "std/sys" import sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext        // not named here, but xlc rc.19 needs it for the generic call
+from "request" import Request
+from "response" import Response, problem, respond, empty
+from "router" import Next
+
+/// Prints a line per request: `GET /users/7 200 1.250 ms`, and the id that `requestId` gave it.
+export fn logger(req: *Request, next: *Next) -> Response {
+    local start := sysClockNanos()
+    local r := next.run(req)
+    local us := (sysClockNanos() - start) / 1000
+    local line := format("{} {} {} {}.{:03} ms", req.method(), &printable(req.path()), r.status, us / 1000, us % 1000)
+    local id := req.get<String>("requestId")
+    if id.isSome() { line.append(format(" {}", id.unwrap())) }
+    println(&line)
+    return r
+}
+
+/// `path` with control characters as `?`, so a request cannot forge lines of the log.
+fn printable(path: str) -> String {
+    local out := String()
+    for i in 0..path.len { out.push(path[i] < 32 || path[i] == 127 ? b'?' : path[i]) }
+    return out
+}
+
+/// Answers 500 when what is inside panics, instead of ending the program. The message goes to standard error, not to the client.
+export fn recover(req: *Request, next: *Next) -> Response {
+    try {
+        return next.run(req)
+    } catch message {
+        eprintln("panic in {} {}: {}", req.method(), &printable(req.path()), message)
+    }
+    return respond(problem(500, ""))
+}
+
+/// Gives each request an id: the X-Request-Id of the client when it is a plain one, or a new one. It is in the response and in
+/// `req.get<String>("requestId")`.
+export fn requestId(req: *Request, next: *Next) -> Response {
+    local id := String(req.header("X-Request-Id"))
+    local plain := id.length() > 0 && id.length() <= 128
+    for i in 0..id.length() {
+        local c := id.at(i)
+        if !(c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'-' || c == b'_' || c == b'.') { plain = false }
+    }
+    if !plain { id = nanoid(21, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") }
+    req.set("requestId", id.clone())
+    local r := next.run(req)
+    r.headers.set("X-Request-Id", &id)
+    return r
+}
+
+/// The headers that tell a browser to be strict: no guessing of media types, no framing by other sites, no full Referer to them.
+export fn secureHeaders(req: *Request, next: *Next) -> Response {
+    local r := next.run(req)
+    r.headers.set("X-Content-Type-Options", "nosniff")
+    r.headers.set("X-Frame-Options", "SAMEORIGIN")
+    r.headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
+    return r
+}
+
+/// Sends text bodies of 1 KiB and more as gzip to clients that take it.
+export fn compress(req: *Request, next: *Next) -> Response {
+    local r := next.run(req)
+    if r.body.length() < 1024 || r.status == 206 || r.headers.has("Content-Encoding") { return r }
+    local media := r.headers.get("Content-Type")
+    if !media.startsWith("text/") && !media.contains("json") && !media.contains("xml") && !media.contains("javascript") { return r }
+    r.headers.add("Vary", "Accept-Encoding")
+    if !accepts(req.header("Accept-Encoding"), "gzip") { return r }
+    r.body = gzip(&r.body, 6)
+    r.headers.set("Content-Encoding", "gzip")
+    // the bytes differ from those the tag was made of (RFC 9110 section 8.8.1)
+    local tag := r.headers.get("ETag")
+    if tag.startsWith("\"") { r.headers.set("ETag", &format("W/{}", &tag)) }
+    return r
+}
+
+/// Whether an Accept-Encoding list has `coding`, not refused with `q=0`.
+fn accepts(list: str, coding: str) -> bool {
+    for item in String(list).toLowerAscii().split(",") {
+        local parts := item.split(";")
+        if !parts.get(0).trim().equals(coding) { continue }
+        if parts.length() == 1 { return true }
+        local q := parts.get(1).trim()
+        return !(q.equals("q=0") || q.equals("q=0.0") || q.equals("q=0.00") || q.equals("q=0.000"))
+    }
+    return false
+}
+
+/// Lets pages of other sites call the API (https://fetch.spec.whatwg.org/#http-cors-protocol) and answers their preflight requests.
+///
+///     app.use(Cors("*"))
+///     app.use(Cors("https://app.example.com, https://admin.example.com"))
+///
+/// The texts are literals, or live as long as the router.
+export class Cors {
+    origins: str
+    methods: str
+    headers: str                // what a request may send; empty: whatever it asks for
+    expose: str                 // response headers scripts may read besides the basic ones
+    credentials: bool           // cookies too; only for origins that are listed
+    maxAge: i64                 // seconds a browser keeps the answer to a preflight
+
+    fn init(self, origins: str) {
+        self.origins = origins
+        self.methods = "GET, HEAD, POST, PUT, PATCH, DELETE"
+        self.headers = ""
+        self.expose = ""
+        self.credentials = false
+        self.maxAge = 600
+    }
+
+    fn lists(self, origin: *String) -> bool {
+        for o in split(self.origins, ",") {
+            if o.trim().equals(origin) { return true }
+        }
+        return false
+    }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        local origin := String(req.header("Origin"))
+        local preflight := req.method() == "OPTIONS" && origin.length() > 0 && req.header("Access-Control-Request-Method").len > 0
+        local r := preflight ? empty(204) : next.run(req)
+        local open := self.origins == "*"
+        if !open { r.headers.add("Vary", "Origin") }
+        if origin.length() == 0 || !open && !self.lists(&origin) { return r }
+        r.headers.set("Access-Control-Allow-Origin", open ? "*" : origin.asStr())
+        if self.credentials && !open { r.headers.set("Access-Control-Allow-Credentials", "true") }
+        if self.expose.len > 0 { r.headers.set("Access-Control-Expose-Headers", self.expose) }
+        if !preflight { return r }
+        r.headers.set("Access-Control-Allow-Methods", self.methods)
+        local wanted := req.header("Access-Control-Request-Headers")
+        if self.headers.len > 0 { r.headers.set("Access-Control-Allow-Headers", self.headers) } else if wanted.len > 0 {
+            r.headers.set("Access-Control-Allow-Headers", wanted)
+            r.headers.add("Vary", "Access-Control-Request-Headers")
+        }
+        r.headers.set("Access-Control-Max-Age", &format("{}", self.maxAge))
+        return r
+    }
+}
+
+/// Answers 503 when what is inside takes longer than `ms`: its waits (sleeps, sockets, channels) end early, as `FiberContext.timeout`
+/// describes. A computation is not cut short. Does nothing without a server.
+export class Timeout {
+    ms: i64
+
+    fn init(self, ms: i64) { self.ms = ms }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        if req.fiber() == nil { return next.run(req) }
+        local r := empty(503)
+        local out := &r
+        if req.fiber().timeout(self.ms, || { *out = next.run(req) }) { return r }
+        return respond(problem(503, "the request took too long"))
+    }
+}
+
+/// Answers 413 to a body of more than `max` bytes. The server itself takes no more than 1 MiB.
+export class BodyLimit {
+    max: usize
+
+    fn init(self, max: usize) { self.max = max }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        return req.body().len > self.max ? respond(problem(413, format("the body may have {} bytes", self.max as u64))) : next.run(req)
+    }
+}
+
+/// Answers 429 to a client address after `max` requests in a window of `seconds`. Behind a proxy every client has the address of the proxy.
+/// The counts are kept until the program ends.
+export class RateLimit {
+    max: i64
+    seconds: i64
+    window: *Window
+
+    fn init(self, max: i64, seconds: i64) {
+        self.max = max
+        self.seconds = seconds
+        self.window = new Window()
+    }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        local (count, wait) = self.window.count(req.remote(), self.seconds)
+        if count <= self.max { return next.run(req) }
+        local r := respond(problem(429, ""))
+        r.headers.set("Retry-After", &format("{}", wait))
+        return r
+    }
+}
+
+/// The requests of each client since the window opened.
+class Window {
+    lock: Mutex
+    counts: HashMap<String, i64>
+    end: i64                    // in seconds of the clock
+
+    fn init(self) {
+        self.counts = HashMap<String, i64>()
+        self.end = 0
+    }
+
+    /// Counts a request of `who`: how many that makes, and the seconds until the window closes.
+    fn count(self, who: String, seconds: i64) -> (i64, i64) {
+        local now := sysClockNanos() / 1000000000
+        mutexLock(&self.lock)
+        if now >= self.end {
+            self.counts.clear()
+            self.end = now + seconds
+        }
+        local before := self.counts.get(who.clone())
+        local n: i64 = before.isSome() ? *before.unwrap() + 1 : 1
+        self.counts.put(who, n)
+        local wait := self.end - now
+        mutexUnlock(&self.lock)
+        return (n, wait)
+    }
+}

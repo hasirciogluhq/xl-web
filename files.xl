@@ -1,0 +1,101 @@
+// Files of a directory, for a route that ends in `*path`:
+//
+//     app.get("/static/*path", Files("public"))
+//
+// A directory is answered with its index.html. Names that start with a dot are not found. Symbolic links are followed. A file of more
+// than 1 GiB is not found.
+from "std" import String, format, xxh64
+from "std/io" import fsReadAll, fsSize
+from "github.com/hasirciogluhq/xl-fiber/blocking" import blocking
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext        // not named here, but xlc rc.19 needs it for the generic call
+from "request" import Request
+from "response" import Response, bytes, empty, problem, respond
+
+define MAX_FILE = 1073741824        // a file is read as a whole
+
+export class Files {
+    root: str                   // a literal, or a text that lives as long as the router
+    maxAge: i64                 // seconds a browser may use a file without asking again
+
+    fn init(self, root: str) {
+        self.root = root
+        self.maxAge = 0
+    }
+
+    fn ()(self, req: *Request) -> Response {
+        local path := String(req.values.length() == 0 ? "" : *req.values.last())
+        if !harmless(&path) { return respond(problem(404, "")) }
+        local file := format("{}/{}", self.root, &path)
+        if path.length() == 0 || path.endsWith("/") { file.append("index.html") }
+        local data := String()
+        local found := false
+        local get := || {                       // a disk may be slow: not on the thread of the other connections
+            found = load(&file, &data)
+            if !found {
+                file.append("/index.html")
+                found = load(&file, &data)
+            }
+        }
+        if req.fiber() == nil { get() } else { blocking(req.fiber(), get) }
+        if !found { return respond(problem(404, "")) }
+
+        local tag := format("\"{:016x}\"", xxh64(data.cstr(), data.length(), 0))
+        local asked := String(req.header("If-None-Match"))
+        local r := asked.contains(tag.asStr()) ? empty(304) : bytes(200, mediaType(&file), data)
+        r.headers.set("ETag", &tag)
+        r.headers.set("Cache-Control", &(self.maxAge > 0 ? format("public, max-age={}", self.maxAge) : String("no-cache")))
+        return r
+    }
+}
+
+/// Whether `path` stays inside the directory on every OS: no `..` or other name with a dot in front, no `\`, `:` or control character.
+fn harmless(path: *String) -> bool {
+    local start := true
+    for i in 0..path.length() {
+        local c := path.at(i)
+        if c < 32 || c == b'\\' || c == b':' || start && (c == b'.' || c == b'/') { return false }
+        start = c == b'/'
+    }
+#if os == "windows"
+    // CON, NUL, COM1 and so on are devices in every directory, with any extension
+    for part in path.toLowerAscii().split("/") {
+        local name := part.split(".").get(0).trim()
+        for device in ["con", "prn", "aux", "nul", "conin$", "conout$"] {
+            if name.equals(*device) { return false }
+        }
+        if name.length() == 4 && (name.startsWith("com") || name.startsWith("lpt")) { return false }
+    }
+#endif
+    return true
+}
+
+/// The whole file; false when it does not exist or is a directory.
+fn load(file: *String, out: *String) -> bool {
+    local size := fsSize(file.cstr())
+    if size < 0 || size > MAX_FILE { return false }           // Linux gives a directory the size 2^63 - 1
+    out.reserve(size as usize + 1)
+    local n := fsReadAll(file.cstr(), out.ptr, size as usize + 2)
+    if n < 0 { return false }
+    out.len = n as usize
+    return true
+}
+
+/// The media type for the extension of `file`.
+export fn mediaType(file: *String) -> str {
+    local at := file.findLast(".")
+    local ext := at < 0 ? String() : file.slice(at as usize + 1, file.length() - at as usize - 1).toLowerAscii()
+    local known := [
+        ("html", "text/html; charset=utf-8"), ("htm", "text/html; charset=utf-8"), ("css", "text/css; charset=utf-8"),
+        ("js", "text/javascript; charset=utf-8"), ("mjs", "text/javascript; charset=utf-8"), ("json", "application/json"),
+        ("txt", "text/plain; charset=utf-8"), ("md", "text/markdown; charset=utf-8"), ("csv", "text/csv; charset=utf-8"),
+        ("xml", "application/xml"), ("svg", "image/svg+xml"), ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"), ("webp", "image/webp"), ("avif", "image/avif"), ("ico", "image/x-icon"), ("woff", "font/woff"),
+        ("woff2", "font/woff2"), ("ttf", "font/ttf"), ("pdf", "application/pdf"), ("wasm", "application/wasm"), ("zip", "application/zip"),
+        ("mp3", "audio/mpeg"), ("mp4", "video/mp4"), ("webm", "video/webm")
+    ]
+    for pair in known {
+        local (name, media) = *pair
+        if ext.equals(name) { return media }
+    }
+    return "application/octet-stream"
+}
