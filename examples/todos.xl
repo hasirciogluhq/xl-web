@@ -1,0 +1,124 @@
+// A JSON API with a store in memory:
+//
+//     curl localhost:8080/todos -H 'Content-Type: application/json' -d '{"title":"write docs"}'
+//     curl 'localhost:8080/todos?done=false'
+//     curl localhost:8080/todos/1 -X PATCH -H 'Content-Type: application/json' -d '{"done":true}'
+//     curl localhost:8080/todos/1 -X DELETE
+from "std" import String, Vec, Option, Mutex, mutexLock, mutexUnlock
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Problem, Cors, Timeout, Server, jsonable, json, empty, problem
+from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, compress
+
+@jsonable
+class Todo {
+    id: i64
+    title: String
+    done: bool
+}
+
+@jsonable
+class NewTodo { title: String }
+
+@jsonable
+class Change {
+    title: Option<String>
+    done: Option<bool>
+}
+
+/// The todos. Handlers run on several threads at once, so each method takes the lock.
+class Store {
+    lock: Mutex
+    todos: Vec<Todo>
+    nextId: i64
+
+    fn init(self) {
+        self.todos = Vec<Todo>()
+        self.nextId = 1
+    }
+
+    fn list(self, req: *Request) -> Result<Response, Problem> {
+        local done := req.query("done")
+        local all := done.isNone()
+        local wanted := done.unwrapOr(String("")).equals("true")
+        local out := Vec<Todo>()
+        mutexLock(&self.lock)
+        for t in self.todos {
+            if all || t.done == wanted { out.push(copy(t)) }
+        }
+        mutexUnlock(&self.lock)
+        return Result.Ok(json(&out))
+    }
+
+    fn add(self, req: *Request) -> Result<Response, Problem> {
+        local input := req.json<NewTodo>()?
+        if input.title.trim().length() == 0 { return Result.Err(problem(422, "title: is empty")) }
+        local t := Todo()
+        t.title = input.title.trim()
+        t.done = false
+        mutexLock(&self.lock)
+        t.id = self.nextId
+        self.nextId++
+        self.todos.push(copy(&t))
+        mutexUnlock(&self.lock)
+        return Result.Ok(json(&t, 201))
+    }
+
+    fn change(self, req: *Request) -> Result<Response, Problem> {
+        local id := req.int("id")?
+        local input := req.json<Change>()?
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        for t in self.todos {
+            if t.id != id { continue }
+            switch input.title {
+                case Option.Some(title) { t.title = title.clone() }
+                case Option.None {}
+            }
+            input.done.take(&t.done)
+            return Result.Ok(json(t))
+        }
+        return Result.Err(problem(404, "no such todo"))
+    }
+
+    fn remove(self, req: *Request) -> Result<Response, Problem> {
+        local id := req.int("id")?
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        for t, i in self.todos {
+            if t.id != id { continue }
+            self.todos.remove(i)
+            return Result.Ok(empty(204))
+        }
+        return Result.Err(problem(404, "no such todo"))
+    }
+}
+
+fn copy(t: *Todo) -> Todo {
+    local out := Todo()
+    out.id = t.id
+    out.title = t.title.clone()
+    out.done = t.done
+    return out
+}
+
+@entry fn main() -> i32 {
+    local store := Store()
+    local s := &store
+    local app := Router()
+    app.use(requestId)
+    app.use(logger)
+    app.use(recover)
+    app.use(Cors("*"))
+    app.use(Timeout(10000))
+    app.use(compress)
+
+    local todos := app.group("/todos")
+    todos.get("/", move |req: *Request| s.list(req))
+    todos.post("/", move |req: *Request| s.add(req))
+    todos.patch("/:id", move |req: *Request| s.change(req))
+    todos.delete("/:id", move |req: *Request| s.remove(req))
+
+    local server := Server(&app)
+    server.port = 8080
+    return server.run()
+}
