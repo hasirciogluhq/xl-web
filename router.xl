@@ -1,0 +1,367 @@
+// The router: which handler answers a request, and which middleware runs around it.
+//
+//     local app := Router()
+//     app.use(logger)
+//     app.get("/users/:id", move |req: *Request| store.find(req))
+//     local admin := app.group("/admin")
+//     admin.use(|req: *Request, next: *Next| allowed(req) ? next.run(req) : text("no", 403))
+//     admin.delete("/users/:id", removeUser)
+//
+// `:name` matches one segment that is not empty, `*name` at the end the rest of the path. A fixed segment wins over `:name`, and that
+// over `*name`; when the winner leads nowhere the others are tried. HEAD is answered by the GET route, OPTIONS and 405 list what is allowed.
+//
+// The middleware of a group runs around every route of the group and of the groups inside it, whichever was added first; that of the
+// router itself also around the 404 and 405 answers. The first one added is the outermost.
+//
+// A handler is a function, a closure or an object with `fn ()`, called with `(*Request)`; it returns what `respond` takes. Middleware is
+// the same with `(*Request, *Next)`. An object is copied for each request: what it changes or owns is behind a pointer. Requests are
+// answered on several threads at once: routes are added before serving, and state that handlers change needs a lock.
+from "std" import String, Vec, Context, serveStream, HttpStream, format, panic
+from "std/str/str" import view
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "request" import Request
+from "response" import Response, hold, release, respond, problem, empty, send
+
+/// A middleware on the heap.
+class Layer {
+    f: *void
+    call: fn(*void, *Request, *Next) -> Response
+    free: fn(*void)
+
+    fn drop(self) {
+        local free := self.free
+        free(self.f)
+    }
+}
+
+fn callLayer<F>(at: *void, req: *Request, next: *Next) -> Response {
+    local f := *(at as *F)              // the only field of a Held
+    return respond(f(req, next))
+}
+
+class Route {
+    method: String
+    pattern: String
+    names: Vec<String>
+    group: *Group
+    f: *void
+    call: fn(*void, *Request) -> Response
+    free: fn(*void)
+
+    fn drop(self) {
+        local free := self.free
+        free(self.f)
+    }
+}
+
+fn callHandler<F>(at: *void, req: *Request) -> Response {
+    local f := *(at as *F)
+    return respond(f(req))
+}
+
+/// The routes under one prefix.
+class Group {
+    prefix: String
+    parent: *Group
+    layers: Vec<*Layer>         // its own
+    chain: Vec<*Layer>          // those of the groups around it, then its own
+}
+
+/// One segment of the paths.
+class Node {
+    segment: String
+    fixed: Vec<*Node>
+    param: *Node
+    rest: *Node
+    routes: Vec<*Route>
+
+    fn init(self, segment: String) {
+        self.segment = segment
+        self.fixed = Vec<*Node>()
+        self.param = nil
+        self.rest = nil
+        self.routes = Vec<*Route>()
+    }
+
+    fn drop(self) {
+        for n in self.fixed { delete *n }
+        for r in self.routes { delete *r }
+        if self.param != nil { delete self.param }
+        if self.rest != nil { delete self.rest }
+    }
+
+    fn route(self, method: str) -> *Route {
+        for r in self.routes {
+            if (*r).method.equals(method) { return *r }
+        }
+        return nil
+    }
+}
+
+class Table {
+    root: *Node
+    groups: Vec<*Group>         // the first is the router's own
+    missing: *Route             // answers what no route does; or nil
+
+    fn init(self) {
+        self.root = new Node(String())
+        self.groups = Vec<*Group>()
+        self.missing = nil
+    }
+
+    fn drop(self) {
+        delete self.root
+        if self.missing != nil { delete self.missing }
+        for g in self.groups {
+            for l in (*g).layers { delete *l }
+            delete *g
+        }
+    }
+
+    fn addGroup(self, prefix: String, parent: *Group) -> *Group {
+        local g := new Group()
+        g.prefix = prefix
+        g.parent = parent
+        g.layers = Vec<*Layer>()
+        g.chain = parent == nil ? Vec<*Layer>() : parent.chain.clone()
+        self.groups.push(g)
+        return g
+    }
+
+    /// Puts the chains together again. A group comes after the one it is in.
+    fn relink(self) {
+        for p in self.groups {
+            local g := *p
+            g.chain = g.parent == nil ? Vec<*Layer>() : g.parent.chain.clone()
+            for l in g.layers { g.chain.push(*l) }
+        }
+    }
+
+    fn add(self, r: *Route) {
+        local path := r.pattern.asStr()
+        if path.len == 0 || path[0] != b'/' { panic(format("route {}: the path must start with /", path).cstr()) }
+        local node := self.root
+        local at: usize = 1
+        while at <= path.len {
+            local end := segmentEnd(path, at)
+            local s := view(path, at, end - at)
+            if s.len > 0 && (s[0] == b':' || s[0] == b'*') {
+                if s.len == 1 { panic(format("route {}: a parameter needs a name", path).cstr()) }
+                r.names.push(String(view(s, 1, s.len - 1)))
+            }
+            if s.len > 0 && s[0] == b':' {
+                if node.param == nil { node.param = new Node(String()) }
+                node = node.param
+            } else if s.len > 0 && s[0] == b'*' {
+                if end < path.len { panic(format("route {}: {} must be the last segment", path, s).cstr()) }
+                if node.rest == nil { node.rest = new Node(String()) }
+                node = node.rest
+            } else {
+                local next := child(node, s)
+                if next == nil {
+                    next = new Node(String(s))
+                    node.fixed.push(next)
+                }
+                node = next
+            }
+            at = end + 1
+        }
+        if node.route(r.method.asStr()) != nil { panic(format("route {} {} is there twice", &r.method, path).cstr()) }
+        node.routes.push(r)
+    }
+}
+
+fn segmentEnd(path: str, at: usize) -> usize {
+    local end := at
+    while end < path.len && path[end] != b'/' { end++ }
+    return end
+}
+
+fn child(node: *Node, segment: str) -> *Node {
+    for n in node.fixed {
+        if (*n).segment.equals(segment) { return *n }
+    }
+    return nil
+}
+
+/// The route of `method` for the path from `at` on, below `node`; `values` gets its parameters. With `allowed`, collects the methods of
+/// every match there instead and returns nil. The depth is that of the longest pattern, and no node is visited twice.
+fn match(node: *Node, method: str, path: str, at: usize, values: *Vec<str>, allowed: *Vec<String>) -> *Route {
+    if at > path.len { return pick(node, method, allowed) }
+    local end := segmentEnd(path, at)
+    local s := view(path, at, end - at)
+    local next := child(node, s)
+    if next != nil {
+        local r := match(next, method, path, end + 1, values, allowed)
+        if r != nil { return r }
+    }
+    if node.param != nil && s.len > 0 {
+        values.push(s)
+        local r := match(node.param, method, path, end + 1, values, allowed)
+        if r != nil { return r }
+        values.pop()
+    }
+    if node.rest != nil {
+        local r := pick(node.rest, method, allowed)
+        if r != nil {
+            values.push(view(path, at, path.len - at))
+            return r
+        }
+    }
+    return nil
+}
+
+fn pick(node: *Node, method: str, allowed: *Vec<String>) -> *Route {
+    if allowed == nil { return node.route(method) }
+    for r in node.routes {
+        if !allowed.contains(&(*r).method) { allowed.push((*r).method.clone()) }
+    }
+    return nil
+}
+
+/// What is left to run for a request: `run` calls the next middleware, or the handler after the last one.
+export class Next {
+    table: *Table
+    route: *Route               // nil: 404 or 405
+    chain: *Vec<*Layer>
+    at: usize
+
+    fn run(self, req: *Request) -> Response {
+        if self.at < self.chain.length() {
+            local layer := *self.chain.get(self.at)
+            local rest := Next()
+            rest.table = self.table
+            rest.route = self.route
+            rest.chain = self.chain
+            rest.at = self.at + 1
+            local call := layer.call
+            return call(layer.f, req, &rest)
+        }
+        if self.route != nil {
+            local call := self.route.call
+            return call(self.route.f, req)
+        }
+        return unmatched(self.table, req)
+    }
+}
+
+/// The answer when no route has both the path and the method.
+fn unmatched(table: *Table, req: *Request) -> Response {
+    local allowed := Vec<String>()
+    local values := Vec<str>()
+    if req.path().len > 0 && req.path()[0] == b'/' { match(table.root, "", req.path(), 1, &values, &allowed) }
+    if allowed.length() == 0 {
+        if table.missing == nil { return respond(problem(404, "")) }
+        local call := table.missing.call
+        return call(table.missing.f, req)
+    }
+    local get := String("GET")
+    local head := String("HEAD")
+    if allowed.contains(&get) && !allowed.contains(&head) { allowed.push(head) }
+    allowed.push(String("OPTIONS"))
+    local list := String()
+    for m, i in allowed {
+        if i > 0 { list.append(", ") }
+        list.append(m)
+    }
+    local out := req.method() == "OPTIONS" ? empty(204) : respond(problem(405, ""))
+    out.headers.set("Allow", &list)
+    return out
+}
+
+export class Router {
+    table: *Table
+    group_: *Group
+    owner: bool                 // false for what `group` returned: it is a view of the router it came from
+
+    fn init(self) {
+        self.table = new Table()
+        self.group_ = self.table.addGroup(String(), nil)
+        self.owner = true
+    }
+
+    fn init(self, table: *Table, group: *Group) {
+        self.table = table
+        self.group_ = group
+        self.owner = false
+    }
+
+    fn drop(self) {
+        if self.owner { delete self.table }
+    }
+
+    /// The routes below `prefix`, with middleware of their own. It must not outlive this router.
+    fn group(self, prefix: str) -> Router {
+        local whole := self.group_.prefix.clone()
+        whole.append(prefix)
+        return Router(self.table, self.table.addGroup(whole, self.group_))
+    }
+
+    fn use<F>(self, layer: F) {
+        if __builtin_needsDrop<F>() { panic("a middleware object must not own a String or the like: it is copied for each request") }
+        local l := new Layer()
+        l.f = hold(layer)
+        l.call = callLayer<F>
+        l.free = release<F>
+        self.group_.layers.push(l)
+        self.table.relink()
+    }
+
+    /// Answers `method` (in capitals) on `path` with `handler`.
+    fn route<F>(self, method: str, path: str, handler: F) {
+        local pattern := self.group_.prefix.clone()
+        if path.len > 0 && !(path == "/" && pattern.length() > 0) { pattern.append(path) }       // "/" of a group is the group's prefix
+        self.table.add(self.makeRoute(method, pattern, handler))
+    }
+
+    fn makeRoute<F>(self, method: str, pattern: String, handler: F) -> *Route {
+        if __builtin_needsDrop<F>() { panic("a handler object must not own a String or the like: it is copied for each request") }
+        local r := new Route()
+        r.method = String(method)
+        r.pattern = pattern
+        r.names = Vec<String>()
+        r.group = self.group_
+        r.f = hold(handler)
+        r.call = callHandler<F>
+        r.free = release<F>
+        return r
+    }
+
+    fn get<F>(self, path: str, handler: F) { self.route("GET", path, handler) }
+    fn post<F>(self, path: str, handler: F) { self.route("POST", path, handler) }
+    fn put<F>(self, path: str, handler: F) { self.route("PUT", path, handler) }
+    fn patch<F>(self, path: str, handler: F) { self.route("PATCH", path, handler) }
+    fn delete<F>(self, path: str, handler: F) { self.route("DELETE", path, handler) }
+
+    /// Answers every path that no route has. Without it that is a 404 problem.
+    fn missing<F>(self, handler: F) {
+        if self.table.missing != nil { delete self.table.missing }
+        self.table.missing = self.makeRoute("", String(), handler)
+    }
+
+    /// The answer to `req`, through every middleware. What a server calls, and a test.
+    fn handle(self, req: *Request) -> Response {
+        local next := Next()
+        next.table = self.table
+        next.route = nil
+        next.at = 0
+        local path := req.path()
+        if path.len > 0 && path[0] == b'/' {
+            next.route = match(self.table.root, req.method(), path, 1, &req.values, nil)
+            if next.route == nil && req.method() == "HEAD" { next.route = match(self.table.root, "GET", path, 1, &req.values, nil) }
+        }
+        next.chain = next.route == nil ? &(*self.table.groups.get(0)).chain : &next.route.group.chain
+        if next.route != nil {
+            req.route = next.route.pattern.asStr()
+            req.names = &next.route.names
+        }
+        return next.run(req)
+    }
+
+    /// Answers the exchange `c`; `ctx` is what `req.fiber()` returns.
+    fn answer(self, c: *Context, ctx: *FiberContext) {
+        local req := Request(c, ctx)
+        local r := self.handle(&req)
+        send(&r, c)
+    }
+}
