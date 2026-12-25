@@ -50,10 +50,15 @@ jobs:
           repository: hasirciogluhq/xl-color
           ref: ${{ env.COLOR_REF }}
           path: .deps/xl-color
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-signal
+          ref: ${{ env.SIGNAL_REF }}
+          path: .deps/xl-signal
       - name: Install xlc
         run: .deps/xl-std/.github/scripts/install-xlc.sh
       - name: test/run.sh
-        run: test/run.sh xlc .deps/xl-std/src .deps/xl-fiber .deps/xl-color
+        run: test/run.sh xlc .deps/xl-std/src .deps/xl-fiber .deps/xl-color .deps/xl-signal
 
   # The macOS code has no runner for now; at least it must type-check.
   check:
@@ -84,6 +89,11 @@ jobs:
           repository: hasirciogluhq/xl-color
           ref: ${{ env.COLOR_REF }}
           path: .deps/xl-color
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-signal
+          ref: ${{ env.SIGNAL_REF }}
+          path: .deps/xl-signal
       - name: Install xlc
         run: .deps/xl-std/.github/scripts/install-xlc.sh
       - name: xlc --check
@@ -92,5 +102,5 @@ jobs:
             echo "$f"
             xlc "$f" --check --target ${{ matrix.target }} -M std=.deps/xl-std/src --import std \
               -M "github.com/hasirciogluhq/xl-web=$PWD/src" -M github.com/hasirciogluhq/xl-fiber=.deps/xl-fiber/src \
-              -M github.com/hasirciogluhq/xl-color=.deps/xl-color -DfeatureDefaultAllocator=true
+              -M github.com/hasirciogluhq/xl-color=.deps/xl-color -M github.com/hasirciogluhq/xl-signal=.deps/xl-signal/src -DfeatureDefaultAllocator=true
           done
