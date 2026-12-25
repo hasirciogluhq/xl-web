@@ -16,7 +16,7 @@ exe=; case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac
 pass=0; fail=0
 build() {  # source output flags...
   local src=$1 out=$2; shift 2
-  "$xlc" "$src" -M "std=$std" --import std -M "github.com/hasirciogluhq/xl-web=$root" -M "github.com/hasirciogluhq/xl-fiber=$fiber" \
+  "$xlc" "$src" -M "std=$std" --import std -M "github.com/hasirciogluhq/xl-web=$root/src" -M "github.com/hasirciogluhq/xl-fiber=$fiber/src" \
     -M "github.com/hasirciogluhq/xl-color=$color" -DfeatureDefaultAllocator=true "$@" -o "$out" >"$work/log" 2>&1
 }
 report() {  # name ok
