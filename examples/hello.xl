@@ -1,0 +1,10 @@
+// The smallest server: open http://localhost:8080/ or /hello/you.
+from "std" import String, format
+from "github.com/hasirciogluhq/xl-web" import Router, Request, serve
+
+@entry fn main() -> i32 {
+    local app := Router()
+    app.get("/", |req: *Request| "hello\n")
+    app.get("/hello/:name", |req: *Request| format("hello {}\n", req.param("name")))
+    return serve(&app, 8080)
+}

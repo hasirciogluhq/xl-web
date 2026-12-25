@@ -1,0 +1,143 @@
+// Serves a Router over HTTP/1.1 on every CPU, with a fiber for each connection (xl-fiber).
+//
+//     return serve(&app, 8080)
+//
+// or, with settings:
+//
+//     local server := Server(&app)
+//     server.host = "127.0.0.1"
+//     server.port = 8080
+//     return server.run()
+//
+// A handler runs on the fiber of its connection. One that sleeps, connects or waits through `req.fiber()` holds up nobody; one that
+// computes or blocks for long holds up the other connections of its thread, see `blocking` in xl-fiber.
+from "std" import String, Vec, Result, Context, Mutex, mutexLock, mutexUnlock, println, eprintln
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpListener, listenTcp
+from "github.com/hasirciogluhq/xl-fiber/http" import HttpServer, fiberContext
+from "router" import Router
+
+fn answer(app: *void, c: *Context) { (app as *Router).answer(c, fiberContext(c)) }
+
+/// What one thread serves with; on its stack.
+class Post {
+    ctx: *FiberContext
+    listener: *TcpListener
+    http: *HttpServer
+}
+
+export class Server {
+    app: *Router
+    host: str                   // an IP address; "::" is every interface, IPv6 and IPv4
+    port: u16                   // 0 lets the OS choose; then `onListen` finds the choice here
+    threads: usize              // 0: one per CPU
+    timeoutMs: i64              // for each wait on a client: the next request, more of it, room to send
+    graceMs: i64                // for the requests under way after `stop`
+    maxConnections: usize       // of each thread; more clients wait in the queue of the socket
+    onListen: fn(*Server)       // called when connections are accepted; it prints the address unless you set it
+
+    lock: Mutex
+    posts: Vec<Post>
+    stopping: bool
+
+    fn init(self, app: *Router) {
+        self.app = app
+        self.host = "::"
+        self.port = 8080
+        self.threads = 0
+        self.timeoutMs = 60000
+        self.graceMs = 10000
+        self.maxConnections = 10000
+        self.onListen = announce
+        self.posts = Vec<Post>()
+        self.stopping = false
+    }
+
+    /// Serves until `stop`; the calling thread waits. 0, or 1 when the address cannot be listened on.
+    fn run(self) -> i32 {
+        local main := FiberContext()
+        local got := self.listen(&main)
+        if got.isErr() {
+            eprintln("xl-web: cannot listen on {} port {} (error {})", self.host, self.port as u64, got.unwrapErr())
+            return 1
+        }
+        local listener := got.unwrap()
+        self.port = listener.port()
+        local rt := Runtime(self.threads)
+        local (me, l) = (self, &listener)
+        for i in 0..rt.threadCount() {
+            rt.spawnOn(i, move |ctx: *FiberContext| { me.work(ctx, l) })
+        }
+        local ready := self.onListen
+        ready(self)
+        rt.wait()
+        return 0
+    }
+
+    fn listen(self, main: *FiberContext) -> Result<TcpListener, i32> {
+        local first := listenTcp(main, String(self.host), self.port)
+        if first.isOk() || self.host != "::" { return first }
+        local error := first.unwrapErr()
+        if !withoutIpv6(error) { return Result.Err(error) }
+        self.host = "0.0.0.0"
+        return listenTcp(main, String(self.host), self.port)
+    }
+
+    fn work(self, ctx: *FiberContext, shared: *TcpListener) {
+        local listener := shared.share(ctx)
+        local http := HttpServer(ctx, self.app as *void, answer)
+        http.timeoutMs = self.timeoutMs
+        http.maxConnections = self.maxConnections
+        local post := Post()
+        post.ctx = ctx
+        post.listener = &listener
+        post.http = &http
+        mutexLock(&self.lock)
+        local late := self.stopping
+        if !late { self.posts.push(post) }
+        mutexUnlock(&self.lock)
+        if !late { http.serve(&listener) }
+    }
+
+    /// Ends `run`: no new connections, idle ones end at once, requests under way have `graceMs` to finish. From any thread, also from a
+    /// handler; a second call does nothing.
+    fn stop(self) {
+        mutexLock(&self.lock)
+        if !self.stopping {
+            self.stopping = true
+            local grace := self.graceMs
+            for p in self.posts {
+                local (listener, http) = (p.listener, p.http)
+                p.ctx.postRemote(move || {
+                    http.timeoutMs = grace              // what `serve` waits for after a close
+                    listener.close()
+                })
+            }
+        }
+        mutexUnlock(&self.lock)
+    }
+}
+
+/// Whether listening on "::" failed because the host has no IPv6, as many containers: EAFNOSUPPORT, or EADDRNOTAVAIL when IPv6 is
+/// only switched off (errno of Linux and macOS, Winsock codes of Windows).
+fn withoutIpv6(error: i32) -> bool {
+    #if os == "windows"
+    return error == -10047 || error == -10049
+    #elif os == "macos"
+    return error == -47 || error == -49
+    #else
+    return error == -97 || error == -99
+    #endif
+}
+
+fn announce(s: *Server) {
+    println("listening on http://localhost:{} ({})", s.port as u64, s.host)
+}
+
+/// Serves `app` on every interface and CPU until the program ends.
+export fn serve(app: *Router, port: u16) -> i32 {
+    local s := Server(app)
+    s.port = port
+    return s.run()
+}

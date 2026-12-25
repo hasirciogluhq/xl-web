@@ -1,0 +1,19 @@
+// Server-sent events and static files: `curl -N http://localhost:8080/clock` prints a tick each second, and the files of the
+// current directory are under http://localhost:8080/files/.
+from "std" import String, format
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, BodyWriter, Files, events, serve
+
+@entry fn main() -> i32 {
+    local app := Router()
+    app.get("/clock", |req: *Request| {
+        local ctx := req.fiber()
+        return events(move |out: *BodyWriter| {
+            for i in 1..=60 {
+                if !out.event("tick", &format("{}", i)) { return }      // the client has left
+                ctx.sleepFor(1000)
+            }
+        })
+    })
+    app.get("/files/*path", Files("."))
+    return serve(&app, 8080)
+}

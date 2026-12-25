@@ -1,0 +1,107 @@
+// The server: requests over sockets on several threads, timeouts, streams and stopping.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Result, Client, Response, format, threadStart, threadJoin, Thread
+from "std/http" import HttpError
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Timeout, BodyWriter, stream
+
+global current: *Server
+global hits: i64 = 0
+global checks: *T
+global port: u16
+global client: Thread
+
+fn ask(ctx: *FiberContext, path: str) -> String {
+    local c := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    c.write(format("GET {} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", path))
+    local all := String()
+    c.readAll(&all)
+    local at := all.find("\r\n\r\n")
+    return at < 0 ? all.clone() : all.slice(at as usize + 4, all.length() - at as usize - 4)
+}
+
+fn clients(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t) = (&ctx, checks)
+    local left := 40
+    local open := &left
+    local start := nowMs()
+    for i in 0..40 {
+        ctx.spawn(move || {
+            if i % 2 == 0 { expectEqStr(t, ask(rt, "/slow").asStr(), "slow") } else {
+                expectEqStr(t, ask(rt, format("/n/{}", i).asStr()).asStr(), format("n{}", i).asStr())
+            }
+            *open -= 1
+            if *open > 0 { return }
+            expectTrue(t, ask(rt, "/late").contains("took too long"))
+            expectEqStr(t, ask(rt, "/stream").asStr(), "3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+            local idle := connectTcp(rt, String("127.0.0.1"), port).unwrap()
+            local rest := String()
+            idle.write(String("GET /n/1 HTTP/1.1\r\nHost: a\r\n\r\n"))
+            rt.sleepFor(20)
+            expectEqStr(t, ask(rt, "/stop").asStr(), "bye")          // answered although it ends the server
+            expectTrue(t, idle.readAll(&rest).isOk())                 // hung up on
+        })
+    }
+    ctx.run()
+    expectTrue(t, nowMs() - start < 5000)
+}
+
+fn whole(t: *T) {
+    checks = t
+    local app := Router()
+    app.get("/n/:n", |req: *Request| -> String {
+        __builtin_atomicAdd(&hits, 1, MemoryOrder.relaxed)
+        return format("n{}", req.param("n"))
+    })
+    app.get("/slow", |req: *Request| -> str {
+        req.fiber().sleepFor(100)
+        return "slow"
+    })
+    local strict := app.group("/late")
+    strict.use(Timeout(20))
+    strict.get("/", |req: *Request| -> str {
+        req.fiber().sleepFor(60000)
+        return "never seen"
+    })
+    app.get("/stream", |req: *Request| {
+        local ctx := req.fiber()
+        return stream("text/plain", move |w: *BodyWriter| {
+            w.write("one")
+            ctx.sleepFor(5)
+            w.write("two")
+        })
+    })
+    app.get("/stop", |req: *Request| -> str {
+        current.stop()
+        return "bye"
+    })
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 3
+    current = &server as usize as *Server
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(clients, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+    expectEq(t, hits, 21)
+}
+
+fn taken(t: *T) {
+    local app := Router()
+    local server := Server(&app)
+    server.host = "not an address"
+    expectEq(t, server.run() as i64, 1)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "a server from its start to its end", whole)
+    test(&s, "an address that cannot be listened on", taken)
+    return suiteRun(&s)
+}
