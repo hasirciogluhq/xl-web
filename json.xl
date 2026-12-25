@@ -1,0 +1,470 @@
+// Typed JSON: `@jsonable` on a struct, class or enum writes its encoder and decoder.
+//
+//     @jsonable
+//     class NewUser {
+//         name: String
+//         age: i32
+//         email: Option<String>        // may be missing or null
+//         @optional tags: Vec<String>   // may be missing
+//     }
+//
+//     local user := decode<NewUser>(text)          // Result<NewUser, String>; Err is "age: expected a whole number"
+//     local text := encode(&user)
+//
+// `Json` is implemented here for the integers, floats, `bool`, `String`, `str` (writing only), `Vec`, `Option`, `HashMap<String, V>` and
+// `RawJson`. The text is RFC 8259 (https://www.rfc-editor.org/rfc/rfc8259); members a type does not have are ignored, and the last of
+// two members with one name counts.
+from "std" import String, Vec, Option, HashMap, JsonWriter, format, jsonSkipRaw, jsonStringDecode
+from "std/collections/result" import Result
+from "std/meta" import Decl, parseDecl, Source
+from "std/str/str" import view
+from "std/str/num" import toU64, toI64, toF64
+
+define MAX_DEPTH = 64
+
+/// What JSON can be written from and read into. `@jsonable` implements it.
+export interface Json {
+    /// Writes the value.
+    fn writeJson(self, w: *JsonWriter)
+    /// Reads the next value into `self`; false after `r.fail`.
+    fn readJson(self, r: *JsonReader) -> bool
+    /// The value for a member that is not there; false when the member is required.
+    fn absentJson(self) -> bool
+}
+
+/// Reads a JSON text from front to back. The first failure stops it: `error` says what and `path` where.
+export class JsonReader {
+    text: str
+    pos: usize
+    depth: usize
+    fresh: bool             // just after `{` or `[`: no comma is due
+    name: String            // the member `nextMember` found
+    path: String
+    error: String
+
+    fn init(self, text: str) {
+        self.text = text
+        self.pos = 0
+        self.depth = 0
+        self.fresh = false
+        self.name = String()
+        self.path = String()
+        self.error = String()
+    }
+
+    /// Records the first failure; always false.
+    fn fail(self, what: str) -> bool {
+        if self.error.length() == 0 { self.error = String(what) }
+        return false
+    }
+
+    /// Puts the member `name` in front of the path of a failure; always false.
+    fn within(self, name: str) -> bool {
+        local path := String(name)
+        if self.path.length() > 0 && self.path.at(0) != b'[' { path.append(".") }
+        path.append(&self.path)
+        self.path = path
+        return false
+    }
+
+    /// The failure as one line: `items[2].price: expected a number`.
+    fn message(self) -> String {
+        local out := self.path.clone()
+        if out.length() > 0 { out.append(": ") }
+        out.append(&self.error)
+        return out
+    }
+
+    /// The first byte of the next value, 0 at the end.
+    fn peek(self) -> u8 {
+        while self.pos < self.text.len {
+            local c := self.text[self.pos]
+            if c != b' ' && c != b'\n' && c != b'\r' && c != b'\t' { return c }
+            self.pos++
+        }
+        return 0
+    }
+
+    /// Skips `c` when it is next.
+    fn take(self, c: u8) -> bool {
+        if self.peek() != c { return false }
+        self.pos++
+        return true
+    }
+
+    fn open(self, c: u8, what: str) -> bool {
+        if !self.take(c) { return self.fail(what) }
+        self.depth++
+        self.fresh = true
+        return self.depth <= MAX_DEPTH || self.fail("nested too deeply")
+    }
+
+    /// Whether another element follows; false at the end and on failure (`failed`).
+    fn more(self, close: u8) -> bool {
+        if self.failed() { return false }
+        if self.take(close) {
+            self.depth--
+            self.fresh = false
+            return false
+        }
+        if !self.fresh && !self.take(b',') { return self.fail("expected a comma or the end") }
+        self.fresh = false
+        return true
+    }
+
+    fn failed(self) -> bool { return self.error.length() > 0 }
+
+    fn beginObject(self) -> bool { return self.open(b'{', "expected an object") }
+
+    /// Moves to the next member and leaves its name in `name`. False at the end of the object and on failure.
+    fn nextMember(self) -> bool {
+        if !self.more(b'}') { return false }
+        if self.peek() != b'"' { return self.fail("expected a member name") }
+        if !self.string(&self.name) { return false }
+        return self.take(b':') || self.fail("expected a colon")
+    }
+
+    fn beginArray(self) -> bool { return self.open(b'[', "expected an array") }
+
+    /// Moves to the next element. False at the end of the array and on failure.
+    fn nextElement(self) -> bool { return self.more(b']') }
+
+    /// The next value as it is written, checked.
+    fn raw(self) -> str {
+        self.peek()
+        local v := jsonSkipRaw(self.text.ptr, self.text.len, &self.pos)
+        if v.len == 0 { self.fail("not valid JSON") }
+        return v
+    }
+
+    fn skip(self) -> bool { return self.raw().len > 0 }
+
+    /// The literal `word`, when it is next.
+    fn literal(self, word: str) -> bool {
+        self.peek()
+        if self.pos + word.len > self.text.len || view(self.text, self.pos, word.len) != word { return false }
+        self.pos += word.len
+        return true
+    }
+
+    fn string(self, out: *String) -> bool {
+        if self.peek() != b'"' { return self.fail("expected a string") }
+        local v := self.raw()
+        if v.len == 0 { return false }
+        *out = jsonStringDecode(view(v, 1, v.len - 2))
+        return true
+    }
+
+    /// The text of the next number.
+    fn number(self, out: *String) -> bool {
+        local c := self.peek()
+        if c != b'-' && (c < b'0' || c > b'9') { return self.fail("expected a number") }
+        local v := self.raw()
+        *out = String(v)
+        return v.len > 0
+    }
+
+    fn signed(self, low: i64, high: i64, out: *i64) -> bool {
+        local digits := String()
+        if !self.number(&digits) { return false }
+        if digits.contains(".") || digits.contains("e") || digits.contains("E") { return self.fail("expected a whole number") }
+        return toI64(&digits, out) && *out >= low && *out <= high || self.fail("number out of range")
+    }
+
+    fn unsigned(self, high: u64, out: *u64) -> bool {
+        local digits := String()
+        if !self.number(&digits) { return false }
+        if digits.contains(".") || digits.contains("e") || digits.contains("E") { return self.fail("expected a whole number") }
+        return toU64(&digits, out) && *out <= high || self.fail("number out of range")
+    }
+}
+
+// ---- the types of the language and std -----------------------------------------------------------
+
+macro signedJson(t: type, low: expr, high: expr) {
+    impl Json for t {
+        fn writeJson(self, w: *JsonWriter) { w.valueInt(*self as i64) }
+        fn readJson(self, r: *JsonReader) -> bool {
+            local v: i64 = 0
+            if !r.signed(low, high, &v) { return false }
+            *self = v as t
+            return true
+        }
+        fn absentJson(self) -> bool { return false }
+    }
+}
+
+macro unsignedJson(t: type, high: expr) {
+    impl Json for t {
+        fn writeJson(self, w: *JsonWriter) {
+            w.sep()
+            w.out.append(format("{}", *self as u64))
+        }
+        fn readJson(self, r: *JsonReader) -> bool {
+            local v: u64 = 0
+            if !r.unsigned(high, &v) { return false }
+            *self = v as t
+            return true
+        }
+        fn absentJson(self) -> bool { return false }
+    }
+}
+
+macro floatJson(t: type) {
+    impl Json for t {
+        /// JSON has no infinity and no NaN: they are written as null.
+        fn writeJson(self, w: *JsonWriter) {
+            local v := *self as f64
+            if v - v != 0.0 {
+                w.valueNull()
+                return
+            }
+            w.sep()
+            w.out.append(format("{}", v))
+        }
+        fn readJson(self, r: *JsonReader) -> bool {
+            local digits := String()
+            local v: f64 = 0.0
+            if !r.number(&digits) { return false }
+            if !toF64(&digits, &v) { return r.fail("number out of range") }
+            *self = v as t
+            return true
+        }
+        fn absentJson(self) -> bool { return false }
+    }
+}
+
+signedJson!(i8, -128, 127)
+signedJson!(i16, -32768, 32767)
+signedJson!(i32, -2147483648, 2147483647)
+signedJson!(i64, -9223372036854775807 - 1, 9223372036854775807)
+unsignedJson!(u8, 255)
+unsignedJson!(u16, 65535)
+unsignedJson!(u32, 4294967295)
+unsignedJson!(u64, ~(0 as u64))
+floatJson!(f32)
+floatJson!(f64)
+
+impl Json for bool {
+    fn writeJson(self, w: *JsonWriter) { w.valueBool(*self) }
+    fn readJson(self, r: *JsonReader) -> bool {
+        *self = r.literal("true")
+        return *self || r.literal("false") || r.fail("expected true or false")
+    }
+    fn absentJson(self) -> bool { return false }
+}
+
+impl Json for str {
+    fn writeJson(self, w: *JsonWriter) { w.valueString(*self) }
+    fn readJson(self, r: *JsonReader) -> bool { return r.fail("a str cannot own text: use String") }
+    fn absentJson(self) -> bool { return false }
+}
+
+impl Json for String {
+    fn writeJson(self, w: *JsonWriter) { w.valueString(self.asStr()) }
+    fn readJson(self, r: *JsonReader) -> bool { return r.string(self) }
+    fn absentJson(self) -> bool { return false }
+}
+
+impl<T: Json> Json for Vec<T> {
+    fn writeJson(self, w: *JsonWriter) {
+        w.beginArray()
+        for x in *self { x.writeJson(w) }
+        w.endArray()
+    }
+
+    fn readJson(self, r: *JsonReader) -> bool {
+        self.clear()
+        if !r.beginArray() { return false }
+        while r.nextElement() {
+            local slot := Slot<T>()
+            if !slot.v.readJson(r) { return r.within(format("[{}]", self.length()).asStr()) }
+            self.push(slot.take())
+        }
+        return !r.failed()
+    }
+
+    fn absentJson(self) -> bool { return false }
+}
+
+impl<T: Json> Json for Option<T> {
+    fn writeJson(self, w: *JsonWriter) {
+        switch *self {
+            case Option.Some(v) { v.writeJson(w) }
+            case Option.None { w.valueNull() }
+        }
+    }
+
+    fn readJson(self, r: *JsonReader) -> bool {
+        *self = Option.None
+        if r.literal("null") { return true }
+        local slot := Slot<T>()
+        if !slot.v.readJson(r) { return false }
+        *self = Option.Some(slot.take())
+        return true
+    }
+
+    fn absentJson(self) -> bool {
+        *self = Option.None
+        return true
+    }
+}
+
+impl<V: Json> Json for HashMap<String, V> {
+    fn writeJson(self, w: *JsonWriter) {
+        w.beginObject()
+        for pair in *self {
+            local (k, v) = pair
+            w.key(k.asStr())
+            v.writeJson(w)
+        }
+        w.endObject()
+    }
+
+    fn readJson(self, r: *JsonReader) -> bool {
+        *self = HashMap<String, V>()
+        if !r.beginObject() { return false }
+        while r.nextMember() {
+            local name := r.name.clone()
+            local slot := Slot<V>()
+            if !slot.v.readJson(r) { return r.within(name.asStr()) }
+            self.put(name, slot.take())
+        }
+        return !r.failed()
+    }
+
+    fn absentJson(self) -> bool { return false }
+}
+
+/// A value kept as JSON text, for a member whose shape is not known in advance.
+export class RawJson {
+    text: String
+
+    fn init(self, text: String) { self.text = text }
+}
+
+impl Json for RawJson {
+    fn writeJson(self, w: *JsonWriter) {
+        w.sep()
+        if self.text.length() == 0 { w.out.append("null") } else { w.out.append(&self.text) }
+    }
+    fn readJson(self, r: *JsonReader) -> bool {
+        self.text = String(r.raw())
+        return !r.failed()
+    }
+    fn absentJson(self) -> bool { return false }
+}
+
+// ---- encode and decode ---------------------------------------------------------------------------
+
+/// Room for a value that is about to be read: all zero, which every type here may be dropped as.
+class Slot<T> {
+    v: T
+
+    /// Moves the value out. The room is all zero again, so its drop does not free what moved.
+    fn take(self) -> T {
+        local v: T = __builtin_read(&self.v)
+        local bytes := &self.v as *u8
+        for i in 0..sizeOf(T) { bytes[i] = 0 }
+        return v
+    }
+}
+
+/// `v` as JSON text.
+export fn encode<T: Json>(v: *T) -> String {
+    local w := JsonWriter()
+    v.writeJson(&w)
+    return w.out.clone()
+}
+
+/// The value the whole of `text` holds, or what is wrong with it.
+export fn decode<T: Json>(text: str) -> Result<T, String> {
+    local r := JsonReader(text)
+    local slot := Slot<T>()
+    if slot.v.readJson(&r) && r.peek() != 0 { r.fail("unexpected text after the value") }
+    if r.failed() { return Result.Err(r.message()) }
+    return Result.Ok(slot.take())
+}
+
+// ---- @jsonable ---------------------------------------------------------------------------------------
+
+/// `@jsonable` implements `Json`. A struct or class is an object with a member per field; a field `@skip` is left out, `@rename("x")` changes
+/// its name in the text and `@optional` lets it be missing (it is then zero or empty). An enum without payloads is the name of its
+/// member. Fields a class sets up in `init` start as zero here: `init` does not run.
+@attribute export fn jsonable(decl: str) -> str {
+    local d := parseDecl(decl)
+    local src := Source()
+    local none := String()
+    emit(&src, "from \"github.com/hasirciogluhq/xl-web/json\" import Json as json$Json, JsonReader as json$Reader", &d.name, &none)
+    emit(&src, "from \"std\" import JsonWriter as json$Writer", &d.name, &none)
+    local generics := d.genericParams()
+    local ty := d.typeName()
+    src.put("impl")
+    src.putString(&generics)
+    emit(&src, " json$Json for ", &d.name, &none)
+    emit(&src, "$ {", &ty, &none)
+    local isEnum := d.kind.asStr() == "enum"
+    emit(&src, "fn writeJson(self, w: *json$Writer) {", &d.name, &none)
+    if isEnum { writeEnum(&src, &d) } else { writeObject(&src, &d) }
+    emit(&src, "}\nfn readJson(self, r: *json$Reader) -> bool {", &d.name, &none)
+    if isEnum { readEnum(&src, &d) } else { readObject(&src, &d) }
+    src.put("return true\n}\nfn absentJson(self) -> bool { return false }\n}\n")
+    return src.finish()
+}
+
+/// Writes `template` as a line, with `name` for every `$` and `label` as a string literal for every `#`. A template that ends in a space
+/// leaves the line open.
+fn emit(src: *Source, template: str, name: *String, label: *String) {
+    for i in 0..template.len {
+        local c := template[i]
+        if c == b'$' { src.putString(name) } else if c == b'#' { src.quoted(label) } else { src.text.push(c) }
+    }
+    if template[template.len - 1] != b' ' { src.put("\n") }
+}
+
+fn writeEnum(src: *Source, d: *Decl) {
+    for m in d.members {
+        emit(src, "if *self == $. ", &d.name, &m.name)
+        emit(src, "$ { w.valueString(#) }", &m.name, &m.name)
+    }
+}
+
+fn readEnum(src: *Source, d: *Decl) {
+    local known := String("expected one of ")
+    src.put("if !r.string(&r.name) { return false }\n")
+    for m, i in d.members {
+        if i > 0 { known.append(", ") }
+        known.append(&m.name)
+        emit(src, "if r.name.equals(#) { *self = $. ", &d.name, &m.name)
+        emit(src, "$ } else ", &m.name, &m.name)
+    }
+    emit(src, "{ return r.fail(#) }", &known, &known)
+}
+
+fn writeObject(src: *Source, d: *Decl) {
+    src.put("w.beginObject()\n")
+    for f in d.fields {
+        if f.has("skip") { continue }
+        local label := f.attrArg("rename", &f.name)
+        emit(src, "w.key(#)\nself.$.writeJson(w)", &f.name, &label)
+    }
+    src.put("w.endObject()\n")
+}
+
+fn readObject(src: *Source, d: *Decl) {
+    for f in d.fields {
+        if !f.has("skip") { emit(src, "local has_$ = false", &f.name, &f.name) }
+    }
+    src.put("if !r.beginObject() { return false }\nwhile r.nextMember() {\n")
+    for f in d.fields {
+        if f.has("skip") { continue }
+        local label := f.attrArg("rename", &f.name)
+        emit(src, "if r.name.equals(#) {\nhas_$ = true\nif !self.$.readJson(r) { return r.within(#) }\n} else ", &f.name, &label)
+    }
+    src.put("{ r.skip() }\n}\nif r.failed() { return false }\n")
+    for f in d.fields {
+        if f.has("skip") || f.has("optional") { continue }
+        local label := f.attrArg("rename", &f.name)
+        emit(src, "if !has_$ && !self.$.absentJson() {\nr.fail(\"is required\")\nreturn r.within(#)\n}", &f.name, &label)
+    }
+}
