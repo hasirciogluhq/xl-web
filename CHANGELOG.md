@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-web/compare/v0.1.1...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* stream static files, bound RateLimit and make stop safe ([#5](https://github.com/hasirciogluhq/xl-web/issues/5)) ([a09f0e5](https://github.com/hasirciogluhq/xl-web/commit/a09f0e523eafe9bc5df3ba9c7da71647c6d40c49))
+
 ## [0.1.1](https://github.com/hasirciogluhq/xl-web/compare/v0.1.0...v0.1.1) (2026-12-25)
 
 
