@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/hasirciogluhq/xl-web/compare/v0.1.0...v0.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* keep the sources in src/ ([#3](https://github.com/hasirciogluhq/xl-web/issues/3)) ([d768747](https://github.com/hasirciogluhq/xl-web/commit/d7687479cdc7f757790948a3b3ec6213fed2db8d))
+
 ## 0.1.0 (2026-12-25)
 
 
