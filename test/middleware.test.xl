@@ -1,0 +1,159 @@
+// The middleware and the file handler, without a socket.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, panic, gunzip, format
+from "std/io" import fsWrite, fsRemove
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, RateLimit, Timeout, Files, text, html, bytes
+from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders, compress
+from "github.com/hasirciogluhq/xl-web/testing" import Call, get
+
+fn cors(t: *T) {
+    local app := Router()
+    app.use(Cors("https://a.example, https://b.example"))
+    app.get("/x", |req: *Request| "x")
+    local c := Call("GET", "/x")
+    c.header("Origin", "https://b.example")
+    local r := c.send(&app)
+    expectEqStr(t, r.headers.get("Access-Control-Allow-Origin").asStr(), "https://b.example")
+    expectEqStr(t, r.headers.get("Vary").asStr(), "Origin")
+    local other := Call("GET", "/x")
+    other.header("Origin", "https://c.example")
+    expectFalse(t, other.send(&app).headers.has("Access-Control-Allow-Origin"))
+    local pre := Call("OPTIONS", "/x")
+    pre.header("Origin", "https://a.example")
+    pre.header("Access-Control-Request-Method", "PUT")
+    pre.header("Access-Control-Request-Headers", "x-key")
+    r = pre.send(&app)
+    expectEq(t, r.status as i64, 204)
+    expectEqStr(t, r.headers.get("Access-Control-Allow-Headers").asStr(), "x-key")
+    expectEqStr(t, r.headers.get("Access-Control-Max-Age").asStr(), "600")
+    local open := Router()
+    local any := Cors("*")
+    any.credentials = true                              // not together with every origin
+    open.use(any)
+    r = c.send(&open)
+    expectEqStr(t, r.headers.get("Access-Control-Allow-Origin").asStr(), "*")
+    expectFalse(t, r.headers.has("Access-Control-Allow-Credentials"))
+}
+
+fn failing(t: *T) {
+    local app := Router()
+    app.use(secureHeaders)
+    app.use(recover)
+    app.get("/bad", |req: *Request| -> Response {
+        panic("on purpose")
+        return text("never")
+    })
+    app.get("/good", |req: *Request| "good")
+    for i in 0..3 {
+        local r := get(&app, "/bad")
+        expectEq(t, r.status as i64, 500)
+        expectFalse(t, r.body.contains("purpose"))
+        expectEqStr(t, r.headers.get("X-Content-Type-Options").asStr(), "nosniff")
+        expectEqStr(t, get(&app, "/good").body.asStr(), "good")
+    }
+}
+
+fn ids(t: *T) {
+    local app := Router()
+    app.use(requestId)
+    app.use(logger)
+    app.get("/", |req: *Request| req.get<String>("requestId").unwrap().clone())
+    local r := get(&app, "/")
+    expectEq(t, r.body.length() as i64, 21)
+    expectEqStr(t, r.headers.get("X-Request-Id").asStr(), r.body.asStr())
+    local c := Call("GET", "/")
+    c.header("X-Request-Id", "abc-1")
+    expectEqStr(t, c.send(&app).body.asStr(), "abc-1")
+    local bad := Call("GET", "/")
+    bad.header("X-Request-Id", "a b")
+    expectEq(t, bad.send(&app).body.length() as i64, 21)
+}
+
+fn gzipped(t: *T) {
+    local app := Router()
+    app.use(compress)
+    app.get("/long", |req: *Request| String("xlang ").repeat(1000))
+    app.get("/short", |req: *Request| "short")
+    app.get("/image", |req: *Request| bytes(200, "image/png", String("0").repeat(5000)))
+    local c := Call("GET", "/long")
+    expectEq(t, c.send(&app).body.length() as i64, 6000)
+    c.header("Accept-Encoding", "br;q=1.0, gzip;q=0.8")
+    local r := c.send(&app)
+    expectTrue(t, r.body.length() < 200)
+    expectEqStr(t, r.headers.get("Content-Encoding").asStr(), "gzip")
+    expectEq(t, gunzip(&r.body, 100000).unwrap().length() as i64, 6000)
+    c.target = String("/short")
+    expectEqStr(t, c.send(&app).body.asStr(), "short")
+    c.target = String("/image")
+    expectEq(t, c.send(&app).body.length() as i64, 5000)
+    local no := Call("GET", "/long")
+    no.header("Accept-Encoding", "gzip;q=0")
+    expectEq(t, no.send(&app).body.length() as i64, 6000)
+}
+
+fn limits(t: *T) {
+    local app := Router()
+    app.use(BodyLimit(4))
+    app.use(RateLimit(2, 3600))
+    app.use(Timeout(10))
+    app.post("/", |req: *Request| "ok")
+    local c := Call("POST", "/")
+    c.body = String("12345")
+    expectEq(t, c.send(&app).status as i64, 413)
+    c.body = String("1234")
+    expectEq(t, c.send(&app).status as i64, 200)
+    expectEq(t, c.send(&app).status as i64, 200)
+    local r := c.send(&app)
+    expectEq(t, r.status as i64, 429)
+    expectTrue(t, r.headers.has("Retry-After"))
+}
+
+fn credentials(t: *T) {
+    local app := Router()
+    app.get("/", |req: *Request| -> String {
+        local basic := req.basic()
+        if basic.isNone() { return req.bearer().unwrapOr(String("none")) }
+        local (name, secret) = basic.unwrap()
+        return format("{}/{}", &name, &secret)
+    })
+    local c := Call("GET", "/")
+    expectEqStr(t, c.send(&app).body.asStr(), "none")
+    c.header("Authorization", "Basic QWxhZGRpbjpvcGVuOnNlc2FtZQ==")
+    expectEqStr(t, c.send(&app).body.asStr(), "Aladdin/open:sesame")
+    c.headers.clear()
+    c.header("Authorization", "bearer t.0.k")
+    expectEqStr(t, c.send(&app).body.asStr(), "t.0.k")
+    c.headers.clear()
+    c.header("Authorization", "Basic !!")
+    expectEqStr(t, c.send(&app).body.asStr(), "none")
+}
+
+fn files(t: *T) {
+    local app := Router()
+    app.get("/s/*path", Files("."))
+    expectTrue(t, fsWrite("xl-web-test.css", "a{}"))
+    local r := get(&app, "/s/xl-web-test.css")
+    expectEq(t, r.status as i64, 200)
+    expectEqStr(t, r.body.asStr(), "a{}")
+    expectEqStr(t, r.headers.get("Content-Type").asStr(), "text/css; charset=utf-8")
+    local again := Call("GET", "/s/xl-web-test.css")
+    again.header("If-None-Match", r.headers.get("ETag").asStr())
+    expectEq(t, again.send(&app).status as i64, 304)
+    fsRemove("xl-web-test.css")
+    for path in ["xl-web-test.css", "../xl-web/index.xl", "%2e%2e/x", ".git/config", "a/../index.xl", "a%5c..%5cx", "c:x", "/etc/passwd", "%2fetc/passwd", "x%00", "test", ""] {
+        expectEq(t, get(&app, format("/s/{}", *path).asStr()).status as i64, 404)
+    }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "Cors", cors)
+    test(&s, "recover and secureHeaders", failing)
+    test(&s, "requestId and logger", ids)
+    test(&s, "compress", gzipped)
+    test(&s, "BodyLimit, RateLimit and Timeout", limits)
+    test(&s, "basic and bearer credentials", credentials)
+    test(&s, "Files stays in its directory", files)
+    return suiteRun(&s)
+}
