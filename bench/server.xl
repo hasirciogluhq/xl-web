@@ -1,14 +1,24 @@
 // The server the load generator measures: one thread, one route with a parameter.
 //     xl build -O3 bench/server.xl -o /tmp/bench-server && /tmp/bench-server
 from "std/str/fmtspec" import format
+from "std/str/num" import toI64
+from "std/str/str" import fromC
+from "std/str/string" import String
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Server
 
-@entry fn main() -> i32 {
+@entry fn main(argc: i32, argv: **u8) -> i32 {
     local app := Router()
     app.get("/hello/:name", |req: *Request| format("hello {}\n", req.param("name")))
     local server := Server(&app)
     server.host = "127.0.0.1"
     server.port = 18089
     server.threads = 1
+    // server [parkAfterMs [cert.pem key.pem]]
+    local ms: i64 = 0
+    if argc > 1 {
+        local digits := String(fromC(argv[1]))
+        if toI64(&digits, &ms) { server.limits.parkAfterMs = ms }
+    }
+    if argc > 3 { server.useTls(fromC(argv[2]), fromC(argv[3])) }
     return server.run()
 }

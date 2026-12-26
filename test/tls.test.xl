@@ -89,6 +89,24 @@ fn requests(ctx: *FiberContext, t: *T) {
     expectTrue(t, getOverHttp2(&secure).contains("secret 127.0.0.1"))
     secure.close()
 
+    // a quiet connection is parked between its requests, and served again each time
+    local paused := connectTls(ctx, String("localhost"), port).unwrap()
+    local seen := String()
+    local piece := String()
+    for i in 0..3 {
+        paused.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+        seen.clear()
+        while !seen.endsWith("secret 127.0.0.1") {
+            piece.clear()
+            local got := paused.read(&piece, 4096)
+            if got.isErr() || got.unwrap() == 0 { break }
+            seen.append(&piece)
+        }
+        expectTrue(t, seen.startsWith("HTTP/1.1 200 OK") && seen.contains("Date: "))
+        ctx.sleepFor(40)
+    }
+    paused.close()
+
     // plain HTTP on the TLS port gets no page
     local plain := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
     plain.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))

@@ -34,6 +34,7 @@ class Answer {
     done: bool
     code: u64                   // of a reset, 0 without one
     order: i64                  // when it was complete, counted from 1
+    dated: bool                 // the response has a Date field
 }
 
 class Client {
@@ -74,6 +75,7 @@ class Client {
         answer.done = false
         answer.code = 0
         answer.order = 0
+        answer.dated = false
         if body.len > 0 { self.conn.send(answer.id, body, true) }
         self.answers.push(answer)
         return answer
@@ -105,6 +107,7 @@ class Client {
             case H2Event.Response(id) {
                 local response := self.conn.takeResponse(id).unwrap()
                 self.find(id).status = response.status
+                self.find(id).dated = response.headers.has("date")
             }
             case H2Event.Body(id) { if id != hold { self.take(id) } }
             case H2Event.End(id) {
@@ -184,6 +187,7 @@ fn streams(ctx: *FiberContext, t: *T) {
     c.await(hello, 0)
     expectEq(t, hello.status as i64, 200)
     expectEqStr(t, hello.body.asStr(), "GET example.test 127.0.0.1")
+    expectTrue(t, hello.dated)
     local echo := c.open(Method.Post, "/echo", String(50000, b'e').asStr())
     c.await(echo, 0)
     expectEq(t, echo.body.length() as i64, 50000)

@@ -19,6 +19,8 @@ published advisories of other web servers and frameworks; the reference says whi
 | A big HTTP/2 header list | `maxHead` for its size, `maxHeaders` for its fields (431) | `http2`: reset and header floods |
 | A WebSocket peer that is gone | Ping after `heartbeatMs`, closed after as long again | `websocket`: upgrades and WebSocket over sockets |
 | A WebSocket message sent byte by byte, within the heartbeat | `messageTimeoutMs` for one message, then close 1008 | `websocket`: a message that is sent too slowly |
+| Many idle connections that fill memory | Idle HTTP/1.1 connections are parked without a fiber; they count against `maxConnections`, end after `idleTimeoutMs` and on `stop` | `park`: both tests |
+| A request hidden in a body nobody read, taken for the next one once the connection is parked (request smuggling) | A connection is parked only when the body was read to its end | `park`: both tests |
 
 ## Uploads
 

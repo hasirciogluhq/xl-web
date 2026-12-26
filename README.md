@@ -184,7 +184,9 @@ server.port = 8080
 return server.run()
 ```
 
-It has one thread for each CPU (`threads`) and one fiber for each connection, with keep-alive and pipelining.
+It has one thread for each CPU (`threads`), with keep-alive and pipelining. A connection has a fiber while it is served. An
+HTTP/1.1 one that is quiet between two requests is parked: it gives up its fiber and buffers until the client sends again. A
+plain one does so after `parkAfterMs` (10 ms), so that a busy one pays nothing for it; a TLS one at once.
 `server.useTls("cert.pem", "key.pem")` serves HTTPS (TLS 1.2 and 1.3). `onListen` is called when connections are
 accepted.
 
@@ -208,6 +210,7 @@ no other. `maxStreams` (100) bounds the requests at once on one connection; the 
 | `handshakeTimeoutMs`, for TLS | 10 s | closed |
 | `maxStreams`, requests of one HTTP/2 connection at once | 100 | refused; too many and the connection ends |
 | `maxUnread`, unread body bytes of one HTTP/2 connection | 4 MiB | the client has to wait |
+| `parkAfterMs`, quiet time of a plain connection before it is parked; 0: at once | 10 ms | it gives up its fiber |
 
 A panic in a handler is a 500, its message goes to standard error and the server goes on.
 

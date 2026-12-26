@@ -58,28 +58,31 @@ impl Exchange for H1Exchange {
     fn abort(self) { self.aborted = true }
 }
 
-/// Serves the requests of `link` until the connection is over. `peer` is the address of the client.
-export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
+/// Serves the requests of `link` until the connection is over: false then. True when `link.parks` and the client has sent nothing
+/// of a next request: the connection is kept and is to be served again when it has. `peer` is the address of the client.
+export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) -> bool {
     local stream: http.ByteStream = link
     local conn := http.ServerConnection(stream)
     local limits := link.limits
     conn.limits.maxHead = limits.maxHead
     conn.limits.maxHeaders = limits.maxHeaders
     conn.limits.maxBody = app.bodyCeiling(limits.maxBody)
+    if link.date != nil { conn.useDate(link.date) }
     local control: TunnelControl = link
     while !control.stopping() {
         link.expect(conn.buffered() > 0 ? Phase.Head : Phase.Idle)
         local got := conn.readRequest()
         if got.isErr() {
+            if link.quiet { return !control.stopping() }
             local error := got.unwrapErr()
             if http.statusFor(&error) != 0 {
                 conn.refuse(&error)
                 link.linger()
             }
-            return
+            return false
         }
         local next := got.unwrap()
-        if next.isNone() { return }
+        if next.isNone() { return false }
         local head := next.unwrap()
         link.expect(Phase.Body)
 
@@ -92,7 +95,7 @@ export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
         if response.switched != nil {
             if conn.wantsUpgrade() {
                 switchProtocols(&conn, &exchange, link, ctx, &response)
-                return
+                return false
             }
             local refusal := respond(problem(426, "this address speaks another protocol"))
             refusal.headers.set("Upgrade", response.header("Upgrade"))
@@ -100,12 +103,20 @@ export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
         } else {
             send(&response, io, req.method() == "HEAD")
         }
-        if exchange.aborted { return }
+        if exchange.aborted { return false }
         if !conn.isReusable() {
             if !conn.bodyDone() { link.linger() }
-            return
+            return false
+        }
+        // Parking gives this `conn` up, so it must hold nothing: a body that is not read to its end would be taken for the next
+        // request by the one that follows.
+        if link.parks && conn.bodyDone() && conn.buffered() == 0 && link.drained() && !control.stopping() {
+            if link.grace <= 0 { return true }
+            // a busy connection keeps its fiber: the next request is waited for here for a moment first
+            if limits.idleTimeoutMs == 0 || link.grace < limits.idleTimeoutMs { link.soon = link.grace }
         }
     }
+    return false
 }
 
 /// Sends the 101 and runs what takes the connection over, on this fiber. The request stays valid while it runs.

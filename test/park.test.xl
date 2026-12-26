@@ -1,0 +1,150 @@
+// Idle keep-alive connections wait without a fiber: they are served again, run out of time, are closed by the client and are
+// ended by `stop`, at once and after a grace.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Result, format, threadStart, threadJoin, Thread
+from "std/str/num" import toI64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server
+
+global port: u16
+global checks: *T
+global client: Thread
+global current: *Server
+
+fn open(ctx: *FiberContext) -> TcpStream { return connectTcp(ctx, String("127.0.0.1"), port).unwrap() }
+
+/// The head and the body of the next response of `c`; "" when the connection ended.
+fn next(c: *TcpStream) -> String {
+    local head := String()
+    local length: i64 = 0
+    while true {
+        local got := c.readLine(8192)
+        if got.isErr() { return String() }
+        local line := got.unwrap()
+        if line.isNone() { return String() }
+        local text := line.unwrap()
+        if text.length() == 0 { break }
+        if text.toLowerAscii().startsWith("content-length: ") {
+            local digits := text.slice(16, text.length() - 16)
+            if !toI64(&digits, &length) { return String() }
+        }
+        head.append(&text)
+        head.append("\n")
+    }
+    if c.readExact(&head, length as usize).isErr() { return String() }
+    return head
+}
+
+fn get(c: *TcpStream, path: str) -> String {
+    c.write(format("GET {} HTTP/1.1\r\nHost: a\r\n\r\n", path))
+    return next(c)
+}
+
+fn visits(ctx: *FiberContext, t: *T) {
+    // the same connection, with pauses long enough for it to be parked in between, and requests sent in pieces
+    local c := open(ctx)
+    for i in 0..5 {
+        local answer := get(&c, format("/n/{}", i).asStr())
+        expectTrue(t, answer.contains("Date: ") && answer.endsWith(format("n{}", i).asStr()))
+        ctx.sleepFor(40)
+    }
+    c.write(String("GET /n/6 HT"))
+    ctx.sleepFor(40)
+    c.write(String("TP/1.1\r\nHost: a\r\n\r\nGET /n/7 HTTP/1.1\r\nHost: a\r\n\r\nGET /n/"))
+    expectTrue(t, next(&c).endsWith("n6"))
+    expectTrue(t, next(&c).endsWith("n7"))
+    ctx.sleepFor(40)
+    c.write(String("8 HTTP/1.1\r\nHost: a\r\n\r\n"))
+    expectTrue(t, next(&c).endsWith("n8"))
+
+    // a body nobody read is not taken for the next request, even when it comes after the response and looks like one
+    local hidden := "GET /n/smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
+    c.write(format("POST /ignore HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", hidden.len as u64))
+    expectTrue(t, next(&c).endsWith("ignored"))
+    ctx.sleepFor(40)
+    c.write(String(hidden))
+    ctx.sleepFor(40)
+    expectTrue(t, get(&c, "/n/after").endsWith("nafter"))
+
+    // two connections may be open at once: a third waits until a parked one is closed by its client
+    local other := open(ctx)
+    expectTrue(t, get(&other, "/n/1").endsWith("n1"))
+    local waiting := open(ctx)
+    waiting.write(String("GET /n/2 HTTP/1.1\r\nHost: a\r\n\r\n"))
+    local start := nowMs()
+    ctx.sleepFor(100)
+    other.close()
+    expectTrue(t, next(&waiting).endsWith("n2"))
+    expectTrue(t, nowMs() - start >= 100)
+    waiting.close()
+
+    // a parked connection is let go when it was quiet for too long
+    local quiet := open(ctx)
+    expectTrue(t, get(&quiet, "/n/3").endsWith("n3"))
+    start = nowMs()
+    local rest := String()
+    expectTrue(t, quiet.readAll(&rest).isOk())
+    expectEq(t, rest.length() as i64, 0)
+    expectTrue(t, nowMs() - start >= 700 && nowMs() - start < 3000)
+
+    // one that never sends anything too
+    local silent := open(ctx)
+    start = nowMs()
+    expectTrue(t, silent.readAll(&rest).isOk())
+    expectTrue(t, nowMs() - start >= 700 && nowMs() - start < 3000)
+
+    // `stop` ends what is parked, served before or not, and `run` returns
+    local served := open(ctx)
+    expectTrue(t, get(&served, "/n/4").endsWith("n4"))
+    local unused := open(ctx)
+    ctx.sleepFor(60)
+    start = nowMs()
+    current.stop()
+    expectTrue(t, served.readAll(&rest).isOk())
+    expectTrue(t, unused.readAll(&rest).isOk())
+    expectEq(t, rest.length() as i64, 0)
+    expectTrue(t, nowMs() - start < 600)
+}
+
+fn drive(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t) = (&ctx, checks)
+    ctx.spawn(move || { visits(rt, t) })
+    ctx.run()
+}
+
+fn serveWith(t: *T, parkAfterMs: i64) {
+    checks = t
+    local app := Router()
+    app.get("/n/:n", |req: *Request| format("n{}", req.param("n")))
+    app.streamed("POST", "/ignore", 1048576, |req: *Request| -> str { return "ignored" })
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    server.signals = false
+    server.limits.parkAfterMs = parkAfterMs
+    server.limits.idleTimeoutMs = 800
+    server.limits.maxConnections = 2
+    current = &server as usize as *Server
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(drive, nil)
+    }
+    local start := nowMs()
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+    expectTrue(t, nowMs() - start < 8000)
+}
+
+fn atOnce(t: *T) { serveWith(t, 0) }
+fn afterGrace(t: *T) { serveWith(t, 10) }
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "connections parked at once", atOnce)
+    test(&s, "connections parked after a grace", afterGrace)
+    return suiteRun(&s)
+}

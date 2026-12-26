@@ -12,6 +12,8 @@
 //
 // A handler runs on the fiber of its connection. One that sleeps, connects or waits through `req.fiber()` holds up nobody; one that
 // computes or blocks for long holds up the other connections of its thread, see `blocking` in xl-fiber.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "std/sys" import sysClockSeconds
 from "std/str/string" import String
 from "std/str/fmtspec" import format
 from "std/collections/vec" import Vec
@@ -23,10 +25,10 @@ from "std/thread/thread" import threadStart, threadJoin, threadValid
 from "github.com/hasirciogluhq/xl-signal" import Outcome, Shutdown, shutdown
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
 from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
-from "github.com/hasirciogluhq/xl-fiber/sync" import Semaphore
+from "github.com/hasirciogluhq/xl-fiber/sync" import Semaphore, Notify
 from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
 from "github.com/hasirciogluhq/xl-fiber/net" import TcpListener, TcpStream, TlsListener, TlsStream, listenTcp, listenTls
-from "github.com/hasirciogluhq/xl-fiber" import ERR_CLOSED, ERR_CANCELLED
+from "github.com/hasirciogluhq/xl-fiber" import ERR_CLOSED, ERR_CANCELLED, Woke
 from "router" import Router
 from "server/limits" import ServerLimits, defaultLimits
 from "server/link" import Link, Socket, Phase
@@ -34,23 +36,52 @@ from "server/h1" import serveHttp1
 from "server/h2" import Http2Server
 
 define RETRY_MS = 10            // after an accept that failed, such as for too many open files
+define FOREVER = 1099511627776  // ms: a park without a limit
 
-/// One connection, from its accept to its end. It belongs to the thread of its worker.
+/// The TLS side of a connection, on the heap: a parked connection must stay where it is.
+class Secured {
+    stream: TlsStream
+    fn init(self, stream: TlsStream) { self.stream = stream }
+}
+
+/// One connection, from its accept to its end. It belongs to the thread of its worker. While the client is quiet between two
+/// requests it is parked: this record stays, without a fiber and without the buffers of HTTP.
 class Session {
-    tcp: TcpStream
-    link: *Link                 // nil until the handshake is done
+    tcp: TcpStream              // handed to `secured` by the handshake
+    secured: *Secured           // nil without TLS
+    peer: String                // the address of the client
+    parked: bool
+    fresh: bool                 // nothing was read yet: it may still be HTTP/2
+    link: *Link                 // nil until the handshake is done, and while parked
     h2: *Http2Server            // nil for HTTP/1.1
-    task: Task
+    task: Task                  // of the fiber that serves; none while parked
     previous: *Session
     next: *Session
 
     // the socket is set here: assigning it to a session made empty would close what the zero bytes name, descriptor 0
     fn init(self, tcp: TcpStream) {
         self.tcp = tcp
+        self.secured = nil
+        self.peer = String()
+        self.parked = false
+        self.fresh = true
         self.link = nil
         self.h2 = nil
         self.previous = nil
         self.next = nil
+    }
+
+    fn drop(self) { if self.secured != nil { delete self.secured } }
+
+    /// Waits for the client without a fiber, then runs `then(why)` on a new one.
+    fn park<F>(self, ms: i64, then: F) {
+        self.parked = true
+        if self.secured == nil { self.tcp.park(ms, then) } else { self.secured.stream.park(ms, then) }
+    }
+
+    /// Ends a parked connection; `park` then hands it back as closed.
+    fn close(self) {
+        if self.secured == nil { self.tcp.close() } else { self.secured.stream.close() }
     }
 }
 
@@ -63,8 +94,11 @@ class Worker {
     room: *Semaphore
     sessions: *Session
     closing: bool
+    group: *TaskGroup           // of the fibers that serve
+    emptied: *Notify            // the last connection has ended
+    date: String                // of the Date field, for every connection of this thread
 
-    fn accepting(self, group: *TaskGroup) {
+    fn accepting(self) {
         while !self.closing {
             if !self.room.acquire() { break }
             if self.closing { break }
@@ -78,16 +112,57 @@ class Worker {
             }
             local session := new Session(got.unwrap())
             self.add(session)
-            local me := self
-            local task := group.spawn(move || {
-                me.connection(session)
-                me.remove(session)
-                delete session
-                me.room.release()
-            })
-            task.fiber.always = true          // a connection that was accepted is seen to its end, or closed by it
-            session.task = task
+            local address := session.tcp.peer()
+            if address.isSome() {
+                local (ip, port) = address.unwrap()
+                session.peer = ip.toString()
+            }
+            // a plain connection needs no fiber before its client has sent something
+            if self.tls == nil {
+                self.park(session)
+            } else {
+                local me := self
+                self.start(session, move || { return me.handshake(session) })
+            }
         }
+    }
+
+    /// Tells the time to the connections of this thread.
+    fn clock(self) {
+        while self.ctx.sleepFor(1000) { self.date = http.httpDate(sysClockSeconds()) }
+    }
+
+    /// Runs `serve` for `s` on a fiber of the group. It is true when the connection is to be parked, false when it is over.
+    fn start<F>(self, s: *Session, serve: F) {
+        local me := self
+        local task := self.group.spawn(move || {
+            if serve() { me.park(s) } else { me.finish(s) }
+        })
+        task.fiber.always = true          // a connection that was accepted is seen to its end, or closed by it
+        s.task = task
+    }
+
+    /// Gives the fiber of `s` up until its client sends something, goes away or has been quiet for too long.
+    fn park(self, s: *Session) {
+        if self.closing {
+            self.finish(s)
+            return
+        }
+        local idle := self.server.limits.idleTimeoutMs
+        // what the connection waited with its fiber counts
+        local waited := s.fresh || s.secured != nil ? 0 : self.server.limits.parkAfterMs
+        local me := self
+        s.park(idle > 0 ? (idle > waited ? idle - waited : 1) : FOREVER, move |why: Woke| {
+            s.parked = false
+            if why == Woke.Ready && !me.closing { me.start(s, move || { return me.converse(s, "") }) } else { me.finish(s) }
+        })
+    }
+
+    fn finish(self, s: *Session) {
+        self.remove(s)
+        delete s
+        self.room.release()
+        if self.sessions == nil { self.emptied.notifyOne() }
     }
 
     fn add(self, s: *Session) {
@@ -102,46 +177,43 @@ class Worker {
         if s.previous != nil { s.previous.next = s.next } else { self.sessions = s.next }
     }
 
-    fn connection(self, s: *Session) {
-        local peer := String()
-        local address := s.tcp.peer()
-        if address.isSome() {
-            local (ip, port) = address.unwrap()
-            peer = ip.toString()
-        }
-        local limits := &self.server.limits
-        if self.tls == nil {
-            local socket: Socket = &s.tcp
-            self.converse(s, socket, peer.asStr(), "")
-            return
-        }
-        // the handshake runs here, so that a silent client holds up nobody, and under a deadline
+    /// The TLS handshake of a new connection, which HTTP/2 is served on right away. True when it is to be parked.
+    fn handshake(self, s: *Session) -> bool {
+        // it runs on a fiber of its own, so that a silent client holds up nobody, and under a deadline
         local shaken: Result<TlsStream, i32> = Result.Err(ERR_CANCELLED)
         local out := &shaken
-        self.ctx.timeout(limits.handshakeTimeoutMs, || { *out = self.tls.handshake(&s.tcp) })
-        if shaken.isErr() { return }
-        local stream := shaken.unwrap()
-        local socket: Socket = &stream
-        local protocol := stream.protocol()
-        self.converse(s, socket, peer.asStr(), protocol.asStr())
+        self.ctx.timeout(self.server.limits.handshakeTimeoutMs, || { *out = self.tls.handshake(&s.tcp) })
+        if shaken.isErr() { return false }
+        s.secured = new Secured(shaken.unwrap())
+        local protocol := s.secured.stream.protocol()
+        if protocol.equals("h2") { return self.converse(s, protocol.asStr()) }
+        return true
     }
 
-    /// Speaks HTTP over `socket`, which the handshake, if any, has agreed on `protocol` for (ALPN; "" without one).
-    fn converse(self, s: *Session, socket: Socket, peer: str, protocol: str) {
+    /// Speaks HTTP on `s`, which the handshake, if any, has agreed on `protocol` for (ALPN; "" without one). True when it is
+    /// to be parked, which only HTTP/1.1 is.
+    fn converse(self, s: *Session, protocol: str) -> bool {
+        local first := s.fresh
+        s.fresh = false
+        local socket: Socket = &s.tcp
+        if s.secured != nil { socket = &s.secured.stream }
         local link := new Link(socket, self.ctx, &self.server.limits, &self.closing)
         defer delete link
+        link.parks = true
+        link.grace = s.secured == nil ? self.server.limits.parkAfterMs : 0
+        link.date = &self.date
         s.link = link
         defer s.link = nil
         // with TLS the handshake said which; without it an HTTP/2 client shows it with its first bytes
-        if protocol == "h2" || self.tls == nil && self.server.http2 && link.startsWithPreface() {
-            local h2 := new Http2Server(self.server.app, link, self.ctx, peer, &s.task)
+        if protocol == "h2" || first && s.secured == nil && self.server.http2 && link.startsWithPreface() {
+            local h2 := new Http2Server(self.server.app, link, self.ctx, s.peer.asStr(), &s.task)
             defer delete h2
             s.h2 = h2
             defer s.h2 = nil
             h2.serve()
-            return
+            return false
         }
-        serveHttp1(self.server.app, link, self.ctx, peer)
+        return serveHttp1(self.server.app, link, self.ctx, s.peer.asStr())
     }
 
     /// Stops accepting and ends what is between two requests. Runs on a fiber of this thread, posted by `stop`.
@@ -151,7 +223,9 @@ class Worker {
         self.room.release()                     // wakes a loop that waits for room
         local s := self.sessions
         while s != nil {
-            if s.h2 != nil {
+            if s.parked {
+                s.close()
+            } else if s.h2 != nil {
                 s.h2.stop()
             } else if s.link == nil || s.link.phase == Phase.Idle || (s.link.phase == Phase.Tunnel && s.link.reading) {
                 s.task.cancel()
@@ -312,6 +386,7 @@ export class Server {
         local share := self.limits.maxConnections / count
         local room := Semaphore(ctx, share > 0 ? share : 1)
         local group := TaskGroup(ctx)
+        local emptied := Notify(ctx)
         local worker := Worker()
         worker.server = self
         worker.ctx = ctx
@@ -320,12 +395,16 @@ export class Server {
         worker.room = &room
         worker.sessions = nil
         worker.closing = false
+        worker.group = &group
+        worker.emptied = &emptied
+        worker.date = http.httpDate(sysClockSeconds())
+        local clock := ctx.spawn(|| { worker.clock() })
 
         mutexLock(&self.lock)
         local late := self.stopping
         if !late { self.workers.push(&worker) }
         mutexUnlock(&self.lock)
-        if !late { worker.accepting(&group) }
+        if !late { worker.accepting() }
 
         // the last thread to stop accepting closes the socket, so that new clients are refused and not left waiting
         mutexLock(&self.lock)
@@ -337,6 +416,10 @@ export class Server {
         // what is left is cancelled; dropping the group waits for it, and then `stop` must no longer find this worker
         group.cancel()
         group.wait()
+        // a connection that was parked has no task: `close` ended it, and it says goodbye on a fiber of its own
+        while worker.sessions != nil && emptied.wait() { }
+        clock.cancel()
+        clock.join()
         self.forget(&worker)
     }
 

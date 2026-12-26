@@ -55,6 +55,11 @@ export class Link {
     reading: bool               // a tunnel waits for the client; `stop` cancels it then
     ahead: String               // received to see which protocol it is, from `taken` on not yet read
     taken: usize
+    parks: bool                 // between two requests the connection may be given up to wait without a fiber
+    grace: i64                  // ms it keeps its fiber for the next request before that; 0: none
+    soon: i64                   // ms the next read between two requests waits before it says `quiet`; 0: the usual time
+    quiet: bool                 // nothing came in that time: the connection is to be parked
+    date: *String               // the text of the Date field, kept current by the server; nil: xl-http reads the clock
 
     fn init(self, socket: Socket, ctx: *FiberContext, limits: *ServerLimits, closing: *bool) {
         self.socket = socket
@@ -67,7 +72,15 @@ export class Link {
         self.reading = false
         self.ahead = String()
         self.taken = 0
+        self.parks = false
+        self.grace = 0
+        self.soon = 0
+        self.quiet = false
+        self.date = nil
     }
+
+    /// Whether nothing that was read ahead is left to be read.
+    fn drained(self) -> bool { return self.taken >= self.ahead.length() }
 
     /// Whether the client starts with the HTTP/2 preface, as one that knows the server speaks it does. What was read to see
     /// that is read again by whoever serves the connection. False also when the client said nothing and is to be let go,
@@ -152,7 +165,13 @@ impl http.ByteStream for Link {
         local ms := self.allowance()
         // between requests nothing is counted, and reading the clock is a system call on some systems
         if self.phase == Phase.Idle {
-            local first := self.receive(into, max, ms)
+            local graced := self.soon > 0
+            local first := self.receive(into, max, graced ? self.soon : ms)
+            self.soon = 0
+            if graced && first.isErr() && first.unwrapErr() == ERR_TIMED_OUT {
+                self.quiet = true
+                return Result.Err(ERR_TIMED_OUT)
+            }
             if first.isOk() && first.unwrap() > 0 { self.expect(Phase.Head) }
             return first
         }

@@ -17,7 +17,7 @@ from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
 from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
 from "github.com/hasirciogluhq/xl-fiber/runtime" import nowMs
 from "github.com/hasirciogluhq/xl-ws" import WebSocket, Role, Settings, settings, Message, WsError, Hello, helloOf, acceptHello,
-    sameOrigin, ServerOptions, Compression, Deflate, Welcome, Carrier, ByteStream, CLOSE_NORMAL, CLOSE_GOING_AWAY,
+    sameOrigin, ServerOptions, Compression, Deflate, Welcome, ByteStream, helloOfConnect, CLOSE_NORMAL, CLOSE_GOING_AWAY,
     CLOSE_INTERNAL_ERROR
 from "request" import Request
 from "response" import Response, switchProtocols, respond, problem
@@ -72,8 +72,7 @@ class Paced {
 
 impl ByteStream for Paced {
     fn read(self, into: *String, max: usize) -> Result<usize, i32> {
-        // `active` is the socket's own note that a data message has begun and not ended
-        if self.limitMs <= 0 || !self.socket.active {
+        if self.limitMs <= 0 || !self.socket.receiving() {
             self.since = 0
             return self.tunnel.stream.read(into, max)
         }
@@ -122,7 +121,7 @@ export class WebSocketConnection {
         while true {
             local got := self.socket.receive()
             if got.isOk() {
-                if !self.socket.active { self.paced.since = 0 }
+                if !self.socket.receiving() { self.paced.since = 0 }
                 return got
             }
             local error := got.unwrapErr()
@@ -238,12 +237,8 @@ export fn webSocket<F>(req: *Request, run: F) -> Response {
 }
 
 export fn webSocket<F>(req: *Request, options: *WebSocketOptions, run: F) -> Response {
-    local asked := helloOf(req.head)
-    if req.head.protocol.length() > 0 {          // an extended CONNECT of HTTP/2, which the server routes as a GET
-        asked.carrier = Carrier.Connect
-        asked.method = String("CONNECT")
-        asked.upgrade = req.head.protocol.clone()
-    }
+    // an extended CONNECT of HTTP/2, which the server routes as a GET
+    local asked := req.head.protocol.length() > 0 ? helloOfConnect(req.head) : helloOf(req.head)
     local offered := ServerOptions { protocols: options.protocols.clone(), compression: options.compression }
     local answer := acceptHello(&asked, &offered, options.allowOrigin)
     if answer.isErr() {

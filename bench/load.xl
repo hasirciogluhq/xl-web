@@ -1,7 +1,8 @@
 // A load generator for bench/server.xl: keep-alive clients on one thread.
 //     load            32 connections for 3 seconds: requests per second and latency
 //     load count N    N requests one after another on one connection
-//     load idle N     opens N connections, sends one request on each and holds them for 10 seconds
+//     load idle N     opens N connections, 100 every 20 ms, sends one request on each and holds them for 10 seconds
+// `count` and `idle` speak TLS when a fourth argument names the certificate of the server.
 from "std/str/string" import String
 from "std/collections/vec" import Vec
 from "std/io/io" import println
@@ -9,7 +10,8 @@ from "std/str/str" import fromC
 from "std/str/num" import toI64
 from "std/sys" import sysClockNanos
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
-from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TlsStream, connectTcp, connectTls
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
 
 define PORT = 18089
 define CONNECTIONS = 32
@@ -17,7 +19,7 @@ define SECONDS = 3
 define REQUEST = "GET /hello/you HTTP/1.1\r\nHost: a\r\n\r\n"
 
 /// Sends one request and reads its whole response; false when the connection failed.
-fn exchange(c: *TcpStream) -> bool {
+fn exchange<S>(c: *S) -> bool {
     if c.write(String(REQUEST)).isErr() { return false }
     local length: i64 = 0
     local status := c.readLine(8192)
@@ -66,27 +68,61 @@ fn load(ctx: *FiberContext) {
         *times.get(n * 99 / 100) / 1000)
 }
 
-/// `count` requests one after another on one connection: for counting what each costs the server.
-fn fixed(ctx: *FiberContext, count: i64) {
+/// `count` requests one after another on `c`.
+fn repeat<S>(c: *S, count: i64) {
+    for i in 0..count {
+        if !exchange(c) { return }
+    }
+    println("answered {}", count)
+}
+
+/// For counting what each request costs the server.
+fn fixed(ctx: *FiberContext, count: i64, secure: bool) {
     ctx.spawn(move || {
-        local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
-        for i in 0..count {
-            if !exchange(&c) { return }
+        if secure {
+            local c := connectTls(ctx, String("localhost"), PORT as u16).unwrap()
+            repeat(&c, count)
+        } else {
+            local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
+            repeat(&c, count)
         }
-        println("answered {}", count)
     })
     ctx.run()
 }
 
-fn idle(ctx: *FiberContext, count: i64) {
+/// One request on an open connection, which is then held.
+fn hold<S>(ctx: *FiberContext, c: *S, lost: *i64) {
+    if !exchange(c) { *lost += 1 }
+    ctx.sleepFor(10000)
+}
+
+fn idle(ctx: *FiberContext, count: i64, secure: bool) {
+    local failed: i64 = 0
+    local lost := &failed
     for i in 0..count {
         ctx.spawn(move || {
-            local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
-            exchange(&c)
-            ctx.sleepFor(10000)
+            ctx.sleepFor(i / 100 * 20)
+            if secure {
+                local got := connectTls(ctx, String("localhost"), PORT as u16)
+                if got.isErr() {
+                    *lost += 1
+                    return
+                }
+                local c := got.unwrap()
+                hold(ctx, &c, lost)
+            } else {
+                local got := connectTcp(ctx, String("127.0.0.1"), PORT)
+                if got.isErr() {
+                    *lost += 1
+                    return
+                }
+                local c := got.unwrap()
+                hold(ctx, &c, lost)
+            }
         })
     }
     ctx.run()
+    if failed > 0 { println("{} connections failed", failed) }
 }
 
 @entry fn main(argc: i32, argv: **u8) -> i32 {
@@ -96,7 +132,9 @@ fn idle(ctx: *FiberContext, count: i64) {
     if argc > 2 {
         local digits := String(fromC(argv[2]))
         if !toI64(&digits, &count) { return 1 }
-        if String(fromC(argv[1])).equals("count") { fixed(&ctx, count) } else { idle(&ctx, count) }
+        local secure := argc > 3
+        if secure { trustSetBundle(argv[3]) }
+        if String(fromC(argv[1])).equals("count") { fixed(&ctx, count, secure) } else { idle(&ctx, count, secure) }
         return 0
     }
     load(&ctx)

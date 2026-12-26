@@ -11,6 +11,9 @@ export struct ServerLimits {
     writeTimeoutMs: i64         // for the client to take up to 64 KiB of a response
     idleTimeoutMs: i64          // for the next request of a connection
     handshakeTimeoutMs: i64     // for the TLS handshake
+    // A plain HTTP/1.1 connection that was quiet this long after a response gives up its fiber and buffers until the client
+    // sends again; 0: at once. A TLS one does so at once, since a read that is given up in a TLS record breaks the stream.
+    parkAfterMs: i64
     maxStreams: u32             // requests of one HTTP/2 connection at once
     maxUnread: usize            // body bytes of one HTTP/2 connection received and not read yet, at least 65535
 }
@@ -27,6 +30,7 @@ export fn defaultLimits() -> ServerLimits {
         writeTimeoutMs: 30000,
         idleTimeoutMs: 60000,
         handshakeTimeoutMs: 10000,
+        parkAfterMs: 10,
         maxStreams: 100,
         maxUnread: 4194304,
     }

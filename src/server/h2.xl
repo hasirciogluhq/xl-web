@@ -69,6 +69,13 @@ class H2Stream {
         self.server.conn.reset(self.id, code)
     }
 
+    /// What a response needs before it goes out over HTTP/2: no HTTP/1.1 fields, and a Date (RFC 9110 section 6.6.1).
+    fn prepare(self, response: *http.Response) {
+        forHttp2(response)
+        local date := self.server.link.date
+        if date != nil && response.status >= 200 && !response.headers.has("date") { response.headers.add("date", date) }
+    }
+
     /// Waits until what this stream sent before has left its queue: that is the pace of its client.
     fn drained(self) -> Result<bool, HttpError> {
         local server := self.server
@@ -129,7 +136,7 @@ impl Exchange for H2Stream {
 
     fn respond(self, response: *http.Response, body: *String) -> Result<bool, HttpError> {
         if self.gone() { return Result.Err(HttpError.Unusable) }
-        forHttp2(response)
+        self.prepare(response)
         if response.status >= 200 && response.status != 204 && response.status != 304 {
             response.headers.set("content-length", &length(body.length()))
         }
@@ -141,7 +148,7 @@ impl Exchange for H2Stream {
 
     fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, HttpError> {
         if self.gone() { return Result.Err(HttpError.Unusable) }
-        forHttp2(response)
+        self.prepare(response)
         switch size {
             case http.BodySize.Length(n) { response.headers.set("content-length", &length(n as usize)) }
             default { }
@@ -455,7 +462,7 @@ export class Http2Server {
     fn takeOver(self, stream: *H2Stream, response: *Response) {
         local head := headOf(response)
         head.status = 200
-        forHttp2(&head)
+        stream.prepare(&head)
         if stream.gone() || self.conn.respond(stream.id, &head, false).isErr() { return }
         local signal: StreamWait = stream
         local channel := h2Channel(&self.conn, stream.id, signal)
