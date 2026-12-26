@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/hasirciogluhq/xl-web/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* Compress and Decompress middleware on xl-http content coding ([64fd83f](https://github.com/hasirciogluhq/xl-web/commit/64fd83f65c95cef04630dbccec6451f41972248a))
+
 ## [0.5.0](https://github.com/hasirciogluhq/xl-web/compare/v0.4.0...v0.5.0) (2026-12-26)
 
 
