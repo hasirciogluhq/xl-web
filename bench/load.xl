@@ -1,5 +1,6 @@
 // A load generator for bench/server.xl: keep-alive clients on one thread.
 //     load            32 connections for 3 seconds: requests per second and latency
+//     load count N    N requests one after another on one connection
 //     load idle N     opens N connections, sends one request on each and holds them for 10 seconds
 from "std/str/string" import String
 from "std/collections/vec" import Vec
@@ -65,6 +66,18 @@ fn load(ctx: *FiberContext) {
         *times.get(n * 99 / 100) / 1000)
 }
 
+/// `count` requests one after another on one connection: for counting what each costs the server.
+fn fixed(ctx: *FiberContext, count: i64) {
+    ctx.spawn(move || {
+        local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
+        for i in 0..count {
+            if !exchange(&c) { return }
+        }
+        println("answered {}", count)
+    })
+    ctx.run()
+}
+
 fn idle(ctx: *FiberContext, count: i64) {
     for i in 0..count {
         ctx.spawn(move || {
@@ -83,7 +96,7 @@ fn idle(ctx: *FiberContext, count: i64) {
     if argc > 2 {
         local digits := String(fromC(argv[2]))
         if !toI64(&digits, &count) { return 1 }
-        idle(&ctx, count)
+        if String(fromC(argv[1])).equals("count") { fixed(&ctx, count) } else { idle(&ctx, count) }
         return 0
     }
     load(&ctx)
