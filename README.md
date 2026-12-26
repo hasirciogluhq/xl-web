@@ -140,8 +140,6 @@ whether it was added before or after them.
 | `recover` | A panic in a handler becomes a 500, and the server goes on |
 | `requestId` | `X-Request-Id`, taken from the request or made up |
 | `secureHeaders` | Headers that tell a browser to be strict |
-| `compress` | gzip for text of 1 KiB and more |
-| `Decompress(max)` | Unpacks a gzip request body: 413 over `max` bytes, 400 when damaged, 415 for another coding |
 | `Cors(origins)` | Cross-origin requests and their preflights |
 | `Timeout(ms)` | 503 when the waits of a handler take too long |
 | `BodyLimit(max)` | 413 for a larger body |
@@ -201,8 +199,13 @@ expectEq(t, call.send(&app).status, 201)
 
 `overWire(&app, raw)` gives what the server would send for raw HTTP/1.1 bytes.
 
+## Security
+
+[docs/security.md](docs/security.md) lists the attacks xl-web defends against, each with its test.
+
 ## Limits
 
+- Bodies are not compressed or decompressed: `compress` and `Decompress` are gone until xl-http has content coding.
 - Databases are packages of their own.
 - A handler or layer object must not own a `String`, `Vec` or the like, because it is copied for each request. Keep a pointer to it,
   as the closures of `examples/todos.xl` do. Adding one panics at the start of the program.
@@ -218,7 +221,6 @@ expectEq(t, call.send(&app).status, 201)
 | `response.xl` | `Response`, `Problem`, `Cookie`, `BodyWriter` and the functions that make them |
 | `json.xl` | `Json`, `@jsonable`, `encode`, `decode` |
 | `middleware.xl` | The layers above |
-| `compression.xl` | `compress`, `Decompress` |
 | `files.xl` | `Files` |
 | `multipart.xl` | `Multipart`, `Part` |
 | `tunnel.xl` | `Tunnel` |

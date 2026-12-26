@@ -258,14 +258,20 @@ fn parameter(params: str, name: str) -> Option<String> {
     return Option.None
 }
 
-/// The last segment of a file name a client sent, with either slash; "" for "." and "..".
+/// The last segment of a file name a client sent: no directory with either slash, no drive as `C:` and no control bytes,
+/// which would cut a path short (NUL); "" for "." and "..".
 fn baseName(filename: str) -> String {
     local start: usize = 0
     for i in 0..filename.len {
         if filename[i] == b'/' || filename[i] == b'\\' { start = i + 1 }
     }
-    local last := filename[start..filename.len]
-    return last == "." || last == ".." ? String() : String(last)
+    local out := String()
+    for i in start..filename.len {
+        if filename[i] >= 32 && filename[i] != 127 { out.push(filename[i]) }
+    }
+    while out.length() >= 2 && out.at(1) == b':' { out = out.slice(2, out.length() - 2) }
+    if out.equals(".") || out.equals("..") { out.clear() }
+    return out
 }
 
 /// A body that is in memory already.

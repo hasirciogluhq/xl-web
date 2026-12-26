@@ -1,0 +1,193 @@
+// multipart/form-data: what is read, what is refused, and uploads that are streamed.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Vec, Result, Option, format
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Problem, Part, Multipart, BodySource, parts
+from "github.com/hasirciogluhq/xl-web/testing" import overWire
+
+define TYPE = "multipart/form-data; boundary=XX"
+
+fn field(disposition: str, data: str) -> String {
+    return format("--XX\r\nContent-Disposition: form-data; {}\r\n\r\n{}\r\n", disposition, data)
+}
+
+/// The status `body` is refused with, 0 when it is read.
+fn status(body: str, contentType: str) -> i64 {
+    switch parts(body, contentType) {
+        case Result.Ok(_) { return 0 }
+        case Result.Err(p) { return p.status as i64 }
+    }
+}
+
+/// The only part of a body with one.
+fn only(body: str) -> Part {
+    local all := parts(body, TYPE).unwrap()
+    local part := Part()
+    part.name = all.get(0).name.clone()
+    part.data = all.get(0).data.clone()
+    part.filename = Option.None
+    switch all.get(0).filename {
+        case Option.Some(given) { part.filename = Option.Some(given.clone()) }
+        case Option.None { }
+    }
+    return part
+}
+
+fn filename(sent: str) -> String {
+    local body := field(format("name=\"f\"; filename=\"{}\"", sent).asStr(), "x")
+    body.append("--XX--")
+    local part := only(body.asStr())
+    switch part.filename {
+        case Option.Some(given) { return given.clone() }
+        case Option.None { return String("none") }
+    }
+}
+
+fn fieldsAndFiles(t: *T) {
+    local body := String("ignored preamble\r\n")
+    body.append(&field("name=\"a;b name=evil\"", "1\r\n--X not the boundary"))
+    body.append("--XX\r\nContent-Type: image/png\r\nContent-Disposition: form-data; name=f; filename=\"p.png\"\r\n\r\nPNG\r\n")
+    body.append("--XX--\r\nignored epilogue")
+    local all := parts(body.asStr(), TYPE).unwrap()
+    expectEq(t, all.length() as i64, 2)
+    expectEqStr(t, all.get(0).name.asStr(), "a;b name=evil")
+    expectTrue(t, all.get(0).filename.isNone())
+    expectEqStr(t, all.get(0).contentType.asStr(), "text/plain")
+    expectEqStr(t, all.get(0).data.asStr(), "1\r\n--X not the boundary")
+    expectEqStr(t, all.get(1).name.asStr(), "f")
+    expectEqStr(t, all.get(1).contentType.asStr(), "image/png")
+    expectEqStr(t, all.get(1).data.asStr(), "PNG")
+    expectEq(t, parts("--XX--", TYPE).unwrap().length() as i64, 0)
+}
+
+fn fileNames(t: *T) {
+    expectEqStr(t, filename("../../etc/passwd").asStr(), "passwd")
+    expectEqStr(t, filename("..\\\\..\\\\x.exe").asStr(), "x.exe")
+    expectEqStr(t, filename("C:evil.dll").asStr(), "evil.dll")
+    expectEqStr(t, filename("..").asStr(), "")
+    expectEqStr(t, filename("dir/..").asStr(), "")
+    local cut := String("a.php")
+    cut.push(0)
+    cut.append(".png")
+    expectEqStr(t, filename(cut.asStr()).asStr(), "a.php.png")
+    expectEqStr(t, filename("10:30 notes.txt").asStr(), "10:30 notes.txt")
+}
+
+fn limits(t: *T) {
+    local body := String()
+    for i in 0..100 { body.append(&field("name=a", "")) }
+    local whole := body.clone()
+    whole.append("--XX--")
+    expectEq(t, status(whole.asStr(), TYPE), 0)
+    body.append(&field("name=a", ""))
+    body.append("--XX--")
+    expectEq(t, status(body.asStr(), TYPE), 413)
+
+    local head := String("--XX\r\nContent-Disposition: form-data; name=a\r\n")
+    for i in 0..1000 { head.append("X-Pad: 0123456789\r\n") }
+    head.append("\r\nx\r\n--XX--")
+    expectEq(t, status(head.asStr(), TYPE), 413)
+    // a head that never ends is given up at the same size
+    local endless := String("--XX\r\nX-Pad: ")
+    endless.append(&String(100000, b'a'))
+    expectEq(t, status(endless.asStr(), TYPE), 413)
+}
+
+fn refused(t: *T) {
+    local good := field("name=a", "1")
+    good.append("--XX--")
+    expectEq(t, status(good.asStr(), "text/plain"), 415)
+    expectEq(t, status(good.asStr(), "multipart/form-data"), 400)
+    expectEq(t, status(good.asStr(), format("multipart/form-data; boundary={}", &String(71, b'x')).asStr()), 400)
+    expectEq(t, status("", TYPE), 400)
+    expectEq(t, status(field("name=a", "never closed").asStr(), TYPE), 400)
+    expectEq(t, status("--XX\r\nContent-Type: text/plain\r\n\r\nx\r\n--XX--", TYPE), 400)
+    expectEq(t, status("--XX\r\nContent-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=b\r\n\r\nx\r\n--XX--", TYPE), 400)
+    expectEq(t, status("--XX\r\nContent-Disposition: form-data; name=\"a\r\n\r\nx\r\n--XX--", TYPE), 400)
+    expectEq(t, status("--XX\r\nno colon\r\n\r\nx\r\n--XX--", TYPE), 400)
+    expectEq(t, status("--XXmore\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--XX--", TYPE), 400)
+}
+
+/// A body that arrives one byte at a time.
+class Drip {
+    data: String
+    at: usize
+}
+
+impl BodySource for Drip {
+    fn take(self, out: *String, max: usize) -> Result<usize, Problem> {
+        if self.at >= self.data.length() { return Result.Ok(0) }
+        out.push(self.data.at(self.at))
+        self.at++
+        return Result.Ok(1)
+    }
+}
+
+fn byteByByte(t: *T) {
+    local drip := Drip()
+    drip.data = field("name=a", "one\r\n-two")
+    drip.data.append(&field("name=b", "skipped"))
+    drip.data.append(&field("name=c", "three"))
+    drip.data.append("--XX--")
+    drip.at = 0
+    local source: BodySource = &drip
+    local form := Multipart.open(source, TYPE).unwrap()
+    local got := String()
+    expectTrue(t, form.next().unwrap())
+    while form.read(&got, 3).unwrap() > 0 { }
+    expectEqStr(t, got.asStr(), "one\r\n-two")
+    expectTrue(t, form.next().unwrap())            // not read: skipped by the next call
+    expectTrue(t, form.next().unwrap())
+    expectEqStr(t, form.name.asStr(), "c")
+    got.clear()
+    while form.read(&got, 3).unwrap() > 0 { }
+    expectEqStr(t, got.asStr(), "three")
+    expectFalse(t, form.next().unwrap())
+}
+
+fn upload(req: *Request) -> Result<String, Problem> {
+    local form := req.multipart()?
+    local piece := String()
+    local total: usize = 0
+    local count: usize = 0
+    while form.next()? {
+        count++
+        while form.read(&piece, 65536)? > 0 {
+            total += piece.length()
+            piece.clear()
+        }
+    }
+    return Result.Ok(format("{} {}", count as u64, total as u64))
+}
+
+fn post(path: str, content: str) -> String {
+    return format("POST {} HTTP/1.1\r\nHost: a\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", path, TYPE,
+        content.len as u64, content)
+}
+
+/// A streamed route takes more than the server's limit for other bodies, and no more than its own.
+fn streamed(t: *T) {
+    local app := Router()
+    app.streamed("POST", "/upload", 4194304, upload)
+    app.post("/plain", |req: *Request| "taken")
+    local body := field("name=f; filename=big", String(3145728, b'z').asStr())
+    body.append("--XX--")
+    local answer := overWire(&app, post("/upload", body.asStr()).asStr())
+    expectTrue(t, answer.startsWith("HTTP/1.1 200 "))
+    expectTrue(t, answer.endsWith("\r\n\r\n1 3145728"))
+    expectTrue(t, overWire(&app, post("/plain", body.asStr()).asStr()).startsWith("HTTP/1.1 413 "))
+    local large := field("name=f", String(5242880, b'z').asStr())
+    large.append("--XX--")
+    expectTrue(t, overWire(&app, post("/upload", large.asStr()).asStr()).startsWith("HTTP/1.1 413 "))
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "fields and files", fieldsAndFiles)
+    test(&s, "file names cannot leave their directory", fileNames)
+    test(&s, "floods of parts and heads", limits)
+    test(&s, "broken bodies", refused)
+    test(&s, "a body that arrives byte by byte", byteByByte)
+    test(&s, "a streamed upload and its limit", streamed)
+    return suiteRun(&s)
+}

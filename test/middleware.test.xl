@@ -1,10 +1,10 @@
 // The middleware and the file handler, without a socket.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, panic, gzip, gunzip, format
+from "std" import String, panic, format
 from "github.com/hasirciogluhq/xl-http" import Headers
 from "std/io" import fsWrite, fsRemove
-from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, Decompress, RateLimit, Timeout, Files, text, html, bytes
-from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders, compress
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, RateLimit, Timeout, Files, text, html, bytes
+from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders
 from "github.com/hasirciogluhq/xl-web/testing" import Call, get
 
 fn cors(t: *T) {
@@ -68,57 +68,6 @@ fn ids(t: *T) {
     local bad := Call("GET", "/")
     bad.header("X-Request-Id", "a b")
     expectEq(t, bad.send(&app).body.length() as i64, 21)
-}
-
-fn gzipped(t: *T) {
-    local app := Router()
-    app.use(compress)
-    app.get("/long", |req: *Request| String("xlang ").repeat(1000))
-    app.get("/short", |req: *Request| "short")
-    app.get("/image", |req: *Request| bytes(200, "image/png", String("0").repeat(5000)))
-    local c := Call("GET", "/long")
-    expectEq(t, c.send(&app).body.length() as i64, 6000)
-    c.header("Accept-Encoding", "br;q=1.0, gzip;q=0.8")
-    local r := c.send(&app)
-    expectTrue(t, r.body.length() < 200)
-    expectEqStr(t, r.header("Content-Encoding"), "gzip")
-    expectEq(t, gunzip(&r.body, 100000).unwrap().length() as i64, 6000)
-    c.head.target = String("/short")
-    expectEqStr(t, c.send(&app).body.asStr(), "short")
-    c.head.target = String("/image")
-    expectEq(t, c.send(&app).body.length() as i64, 5000)
-    local no := Call("GET", "/long")
-    no.header("Accept-Encoding", "gzip;q=0")
-    expectEq(t, no.send(&app).body.length() as i64, 6000)
-}
-
-fn unpacked(t: *T) {
-    local app := Router()
-    app.use(Decompress(6000))
-    app.use(Decompress(6000))                    // the second one leaves the plain body alone
-    app.post("/", |req: *Request| String(req.body()))
-    local c := Call("POST", "/")
-    c.body = String("plain")
-    expectEqStr(t, c.send(&app).body.asStr(), "plain")
-    c.header("Content-Encoding", "GZIP")
-    local r := c.send(&app)
-    expectEq(t, r.status as i64, 400)
-    local text := String("xlang ").repeat(1000)
-    c.body = gzip(&text, 6)
-    expectEqStr(t, c.send(&app).body.asStr(), text.asStr())
-    c.body.len -= 1                              // cut short
-    expectEq(t, c.send(&app).status as i64, 400)
-    text.append("!")
-    c.body = gzip(&text, 6)
-    expectEq(t, c.send(&app).status as i64, 413)
-    c.body = String()
-    expectEq(t, c.send(&app).status as i64, 200)
-    local other := Call("POST", "/")
-    other.header("Content-Encoding", "br")
-    other.body = String("x")
-    r = other.send(&app)
-    expectEq(t, r.status as i64, 415)
-    expectEqStr(t, r.header("Accept-Encoding"), "gzip")
 }
 
 fn limits(t: *T) {
@@ -249,8 +198,6 @@ fn clientBound(t: *T) {
     test(&s, "Cors", cors)
     test(&s, "recover and secureHeaders", failing)
     test(&s, "requestId and logger", ids)
-    test(&s, "compress", gzipped)
-    test(&s, "Decompress unpacks gzip bodies", unpacked)
     test(&s, "BodyLimit, RateLimit and Timeout", limits)
     test(&s, "basic and bearer credentials", credentials)
     test(&s, "Files stays in its directory", files)

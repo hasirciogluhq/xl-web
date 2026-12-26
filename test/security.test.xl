@@ -1,0 +1,163 @@
+// Attacks on a web framework, each with what stops it; docs/security.md lists them by the names used here.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, format
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, RateLimit, Files, Cookie, text, redirect
+from "github.com/hasirciogluhq/xl-web/testing" import overWire
+
+/// The answer to `GET target`.
+fn ask(app: *Router, target: str, extra: str) -> String {
+    return overWire(app, format("GET {} HTTP/1.1\r\nHost: a\r\n{}Connection: close\r\n\r\n", target, extra).asStr())
+}
+
+fn status(answer: *String) -> str { return answer.asStr().len < 12 ? "" : answer.asStr()[9..12] }
+
+fn expectStatus(t: *T, app: *Router, target: str, expected: str) {
+    local answer := ask(app, target, "")
+    expectEqStr(t, status(&answer), expected)
+}
+
+fn guard(req: *Request, next: *Next) -> Response {
+    return req.header("Authorization").len > 0 ? next.run(req) : text("no", 401)
+}
+
+/// Another spelling of a guarded path reaches the guard or nothing.
+fn routeBypass(t: *T) {
+    local app := Router()
+    local admin := app.group("/admin")
+    admin.use(guard)
+    admin.get("/users", |req: *Request| "secret")
+    app.get("/:page", |req: *Request| format("page {}", req.param("page")))
+    expectStatus(t, &app, "/admin/users", "401")
+    expectStatus(t, &app, "/%61dmin/users", "401")
+    expectStatus(t, &app, "/admin/%75sers", "401")
+    expectStatus(t, &app, "/ADMIN/users", "404")
+    expectStatus(t, &app, "/Admin/users", "404")
+    expectStatus(t, &app, "//admin/users", "404")
+    expectStatus(t, &app, "/admin//users", "404")
+    expectStatus(t, &app, "/admin/users/", "404")
+    expectStatus(t, &app, "/x/../admin/users", "404")
+    // an encoded slash does not split a segment: this is one page, not the admin route
+    local answer := ask(&app, "/admin%2Fusers", "")
+    expectTrue(t, answer.endsWith("page admin/users"))
+}
+
+fn decodedOnce(t: *T) {
+    local app := Router()
+    app.get("/f/:name", |req: *Request| format("{}|{}", req.param("name"), req.path()))
+    expectTrue(t, ask(&app, "/f/%252e%252e", "").endsWith("\r\n\r\n%2e%2e|/f/%2e%2e"))
+    expectTrue(t, ask(&app, "/f/a%252Fb", "").endsWith("\r\n\r\na%2Fb|/f/a%2Fb"))
+}
+
+fn traversal(t: *T) {
+    local app := Router()
+    app.get("/s/*path", Files("src"))
+    expectStatus(t, &app, "/s/index.xl", "200")
+    for target in ["/s/../xlang.toml", "/s/%2e%2e/xlang.toml", "/s/..%2fxlang.toml", "/s/%2e%2e%2fxlang.toml",
+        "/s/%252e%252e/xlang.toml", "/s/..%5cxlang.toml", "/s/server/../../xlang.toml", "/s/%2fetc%2fpasswd", "/s//etc/passwd",
+        "/s/index.xl%00.txt"] {
+        local answer := ask(&app, *target, "")
+        expectFalse(t, answer.startsWith("HTTP/1.1 200"))
+        expectFalse(t, answer.contains("[package]"))
+    }
+}
+
+fn corsOrigins(t: *T) {
+    local app := Router()
+    local open := Cors("*")
+    open.credentials = true
+    app.use(open)
+    app.get("/", |req: *Request| "ok")
+    local answer := ask(&app, "/", "Origin: http://evil.test\r\n")
+    expectTrue(t, answer.contains("Access-Control-Allow-Origin: *\r\n"))
+    expectFalse(t, answer.contains("Access-Control-Allow-Credentials"))
+
+    local listed := Router()
+    local cors := Cors("https://good.test")
+    cors.credentials = true
+    listed.use(cors)
+    listed.get("/", |req: *Request| "ok")
+    for origin in ["http://evil.test", "https://good.test.evil.test", "https://evilgood.test", "null"] {
+        local refused := ask(&listed, "/", format("Origin: {}\r\n", *origin).asStr())
+        expectFalse(t, refused.contains("Access-Control-Allow"))
+    }
+}
+
+fn headerInjection(t: *T) {
+    local app := Router()
+    app.get("/go", |req: *Request| redirect(req.query("to").unwrapOr(String("/")).asStr(), 302))
+    app.get("/header", |req: *Request| {
+        local r := text("ok")
+        r.headers.set("X-Name", &req.query("v").unwrapOr(String()))
+        return r
+    })
+    app.get("/field", |req: *Request| {
+        local r := text("ok")
+        r.headers.set(req.query("v").unwrapOr(String()).asStr(), "1")
+        return r
+    })
+    app.get("/cookie", |req: *Request| {
+        local r := text("ok")
+        local c := Cookie("id", req.query("v").unwrapOr(String()).asStr())
+        r.cookie(&c)
+        return r
+    })
+    local evil := "%0d%0aSet-Cookie:%20a=b%0d%0a%0d%0a<script>"
+    for path in ["/go?to=", "/header?v=", "/cookie?v="] {
+        local answer := ask(&app, format("{}{}", *path, evil).asStr(), "")
+        expectFalse(t, answer.contains("\r\nSet-Cookie: a=b"))
+        expectFalse(t, answer.contains("\r\n\r\n<script>"))
+    }
+    // a name that is no token is not sent at all
+    local answer := ask(&app, "/field?v=A%0d%0aB", "")
+    expectTrue(t, answer.startsWith("HTTP/1.1 500"))
+    expectFalse(t, answer.contains("\r\nB: 1"))
+}
+
+/// Framing that two servers could read differently is refused, and nothing after it is served.
+fn smuggling(t: *T) {
+    local app := Router()
+    app.post("/", |req: *Request| "taken")
+    app.get("/hidden", |req: *Request| "hidden")
+    local next := "GET /hidden HTTP/1.1\r\nHost: a\r\n\r\n"
+    for head in ["Content-Length: 4\r\nTransfer-Encoding: chunked\r\n", "Content-Length: 4\r\nContent-Length: 40\r\n",
+        "Content-Length: +4\r\n", "Transfer-Encoding: chunked, identity\r\n", "Transfer-Encoding : chunked\r\n",
+        "X-A: 1\r\n folded\r\n"] {
+        local answer := overWire(&app, format("POST / HTTP/1.1\r\nHost: a\r\n{}\r\n0\r\n\r\n{}", *head, next).asStr())
+        expectTrue(t, answer.startsWith("HTTP/1.1 400") || answer.startsWith("HTTP/1.1 501"))
+        expectFalse(t, answer.contains("hidden"))
+    }
+}
+
+/// No path makes the server itself send the client to another site.
+fn openRedirect(t: *T) {
+    local app := Router()
+    app.get("/a/", |req: *Request| "a")
+    app.get("/files/*path", Files("src"))
+    for target in ["//evil.test", "//evil.test/", "/\\evil.test", "/a", "/files/server", "//evil.test/%2e%2e", "http://evil.test//x"] {
+        local answer := ask(&app, *target, "")
+        expectFalse(t, answer.contains("\r\nLocation:"))
+    }
+}
+
+fn forwardedFor(t: *T) {
+    local app := Router()
+    app.use(RateLimit(1, 3600))
+    app.get("/", |req: *Request| req.remote())
+    expectTrue(t, ask(&app, "/", "X-Forwarded-For: 1.1.1.1\r\n").endsWith("\r\n\r\n192.0.2.7"))
+    local second := ask(&app, "/", "X-Forwarded-For: 2.2.2.2\r\nForwarded: for=3.3.3.3\r\n")
+    expectEqStr(t, status(&second), "429")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "route bypass", routeBypass)
+    test(&s, "double decoding", decodedOnce)
+    test(&s, "path traversal", traversal)
+    test(&s, "CORS origins and credentials", corsOrigins)
+    test(&s, "header injection", headerInjection)
+    test(&s, "request smuggling", smuggling)
+    test(&s, "open redirect", openRedirect)
+    test(&s, "forwarded addresses", forwardedFor)
+    return suiteRun(&s)
+}
