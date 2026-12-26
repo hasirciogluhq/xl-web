@@ -8,12 +8,16 @@ from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Tunnel, s
     WebSocketConnection, Message
 from "github.com/hasirciogluhq/xl-web/testing" import overWire
 from "std" import panic
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import Http2Connection, Http2Role, H2Event, Method, h2Tunnel, CANCEL
 
 global port: u16
 global checks: *T
 global client: Thread
 global current: *Server
 global served: i64 = 0
+global flooded: i64 = 0             // 4 MiB messages that went out
+global failed: i64 = 0              // and those that did not
 global body: fn(*FiberContext, *T)
 
 class Wire { tcp: TcpStream
@@ -109,7 +113,15 @@ fn app() -> Router {
         while ws.sendText("tick").isOk() { ws.tunnel.ctx.sleepFor(50) }
         served++
     }))
-    routes.get("/lines", |req: *Request| switchProtocols("lines", |tunnel: *Tunnel| {
+    routes.get("/big", |req: *Request| String(2097152, b'x'))
+    routes.get("/flood", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
+        if ws.sendBinary(&String(4194304, b'f')).isOk() {
+            flooded++
+        } else {
+            failed++
+        }
+    }))
+    routes.get("/lines",|req: *Request| switchProtocols("lines", |tunnel: *Tunnel| {
         local piece := String()
         while true {
             piece.clear()
@@ -192,9 +204,13 @@ fn drive(p: *void) {
     ctx.run()
 }
 
-fn upgrades(t: *T) {
+fn upgrades(t: *T) { against(t, protocols) }
+
+fn tunnels(t: *T) { against(t, overHttp2) }
+
+fn against(t: *T, script: fn(*FiberContext, *T)) {
     checks = t
-    body = protocols
+    body = script
     local routes := app()
     local server := new Server(&routes)
     defer delete server
@@ -211,6 +227,144 @@ fn upgrades(t: *T) {
     expectEq(t, server.run() as i64, 0)
     threadJoin(client)
     expectTrue(t, nowMs() - start < 9000)         // nothing waited for the grace time of 10 s
+}
+
+/// An HTTP/2 client by prior knowledge. On the heap: its connection holds a pointer to its `wire`.
+class H2 {
+    wire: Wire
+    conn: Http2Connection
+
+    fn init(self, tcp: TcpStream) {
+        self.wire = Wire(tcp)
+        local bytes: ByteStream = &self.wire
+        self.conn = Http2Connection(bytes, Http2Role.Client)
+    }
+}
+
+/// The status of the answer to stream `id`, 0 when none comes. Other events are dropped.
+fn statusOf(c: *H2, id: u32) -> u16 {
+    while true {
+        local got := c.conn.next()
+        if got.isErr() { return 0 }
+        local arrived := got.unwrap()
+        if arrived.isNone() { return 0 }
+        local event := arrived.unwrap()
+        switch event {
+            case H2Event.Response(other) {
+                if other == id { return c.conn.takeResponse(id).unwrap().status }
+            }
+            default { }
+        }
+    }
+    return 0
+}
+
+fn extendedConnect(c: *H2, path: str, protocol: str, origin: str) -> u32 {
+    local request := http.Request(Method.Connect, path)
+    request.authority = String("a")
+    request.protocol.append(protocol)
+    request.headers.add("Sec-WebSocket-Version", "13")
+    if origin.len > 0 { request.headers.add("Origin", origin) }
+    return c.conn.request(&request, false).unwrap()
+}
+
+fn plainGet(c: *H2, path: str) -> u32 {
+    local request := http.Request(Method.Get, path)
+    request.authority = String("a")
+    return c.conn.request(&request, true).unwrap()
+}
+
+/// The length of the body of `id`, read to its end.
+fn drain(c: *H2, id: u32) -> usize {
+    local body := String()
+    while true {
+        local got := c.conn.read(id, &body, 65536)
+        if got.isErr() { break }
+        if got.unwrap() > 0 { continue }
+        if c.conn.hasEnded(id) { break }
+        local stepped := c.conn.step()
+        if stepped.isErr() || !stepped.unwrap() { break }
+    }
+    return body.length()
+}
+
+fn overHttp2(ctx: *FiberContext, t: *T) {
+    local c := new H2(connectTcp(ctx, String("127.0.0.1"), port).unwrap())
+    defer delete c
+    while !c.conn.allowsConnectProtocol() {
+        local stepped := c.conn.step()
+        if stepped.isErr() || !stepped.unwrap() { break }
+    }
+    expectTrue(t, c.conn.allowsConnectProtocol())
+
+    // a stream that is not read stays busy beside the WebSocket
+    local big := plainGet(c, "/big")
+    local echoed := extendedConnect(c, "/echo/red", "websocket", "")
+    expectEq(t, statusOf(c, echoed) as i64, 200)
+    local first := h2Tunnel(&c.conn, echoed).unwrap()
+    local ws := WebSocket(&first, Role.Client, settings(), Option.None)
+    ws.sendText(&String("hi"))
+    expectEqStr(t, next(&ws).asStr(), "text red: hi")
+    ws.sendBinary(&String(200000, b'x'))
+    expectEqStr(t, next(&ws).asStr(), "binary 200000")
+    ws.sendText(&String("bye"))
+    expectEqStr(t, next(&ws).asStr(), "close 1000")
+    expectEq(t, drain(c, big) as i64, 2097152)
+
+    // what is no WebSocket handshake gets no tunnel
+    local foreign := extendedConnect(c, "/echo/red", "websocket", "http://evil.test")
+    expectEq(t, statusOf(c, foreign) as i64, 403)
+    local ordinary := extendedConnect(c, "/", "websocket", "")
+    expectEq(t, statusOf(c, ordinary) as i64, 400)
+    local unknown := extendedConnect(c, "/echo/red", "other", "")
+    expectEq(t, statusOf(c, unknown) as i64, 501)
+
+    // the client keeps its window shut, so that the write of the server waits, then takes all of it
+    local before := flooded
+    local held := extendedConnect(c, "/flood", "websocket", "")
+    expectEq(t, statusOf(c, held) as i64, 200)
+    ctx.sleepFor(200)
+    expectEq(t, flooded, before)
+    local second := h2Tunnel(&c.conn, held).unwrap()
+    local taking := WebSocket(&second, Role.Client, settings(), Option.None)
+    expectEqStr(t, next(&taking).asStr(), "binary 4194304")
+    expectEqStr(t, next(&taking).asStr(), "close 1000")
+    expectEq(t, flooded, before + 1)
+
+    // a reset while the write waits ends it at once, and the connection goes on
+    local dropped := extendedConnect(c, "/flood", "websocket", "")
+    expectEq(t, statusOf(c, dropped) as i64, 200)
+    ctx.sleepFor(200)
+    c.conn.reset(dropped, CANCEL)
+    ctx.sleepFor(100)
+    local after := plainGet(c, "/")
+    expectEq(t, statusOf(c, after) as i64, 200)
+    expectEq(t, failed, 1)
+
+    // `stop` says GOAWAY and closes the WebSocket with 1001
+    local last := extendedConnect(c, "/echo/blue", "websocket", "")
+    expectEq(t, statusOf(c, last) as i64, 200)
+    local third := h2Tunnel(&c.conn, last).unwrap()
+    local waiting := WebSocket(&third, Role.Client, settings(), Option.None)
+    waiting.sendText(&String("here"))
+    expectEqStr(t, next(&waiting).asStr(), "text blue: here")
+    local start := nowMs()
+    current.stop()
+    expectEqStr(t, next(&waiting).asStr(), "close 1001")
+    local goAway := false
+    while true {
+        local got := c.conn.next()
+        if got.isErr() { break }
+        local arrived := got.unwrap()
+        if arrived.isNone() { break }
+        local event := arrived.unwrap()
+        switch event {
+            case H2Event.GoAway { goAway = true }
+            default { }
+        }
+    }
+    expectTrue(t, goAway)
+    expectTrue(t, nowMs() - start < 3000)
 }
 
 fn refused(t: *T) {
@@ -233,5 +387,6 @@ fn refused(t: *T) {
     suiteInit(&s)
     test(&s, "upgrades and WebSocket over sockets", upgrades)
     test(&s, "a request that is not taken", refused)
+    test(&s, "WebSocket over HTTP/2", tunnels)
     return suiteRun(&s)
 }

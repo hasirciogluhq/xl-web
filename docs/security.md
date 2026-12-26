@@ -47,13 +47,13 @@ published advisories of other web servers and frameworks; the reference says whi
 | Response splitting through a header, redirect or cookie value (CVE-2023-29401 is of this family) | Line breaks are removed; a field name that is no token gives 500 | `security`: header injection |
 | CORS that lets any origin use cookies | `Cors("*")` never allows credentials; listed origins are compared whole | `security`: CORS origins and credentials |
 | A forged `X-Forwarded-For` to pass a rate limit | `remote()` is the address of the connection | `security`: forwarded addresses |
-| Cross-site WebSocket hijacking | By default `Origin` must match `Host` | `websocket`: a request that is not taken |
+| Cross-site WebSocket hijacking, over HTTP/1.1 and HTTP/2 | By default `Origin` must match `Host` | `websocket`: a request that is not taken; WebSocket over HTTP/2 |
 | A panic that takes the server down | 500, or the response is cut; the server goes on | `limits`: panics, pipelining and the client address |
 
 ## Not covered
 
 - `redirect` sends the location it is given. A location made from client input can point anywhere.
-- Bodies are not decompressed, so there is no decompression bomb over HTTP. WebSocket compression is off unless a route
-  turns it on, and its limits are those of xl-ws.
+- WebSocket compression is off unless a route turns it on. It costs about 400 KiB for a connection that has sent a
+  compressed message, and its limits are those of xl-ws.
 - There is no limit on connections or requests from one address besides `RateLimit`, which behind a proxy sees the proxy.
 - A WebSocket client that sends a message very slowly, byte by byte within the heartbeat, is not cut off.

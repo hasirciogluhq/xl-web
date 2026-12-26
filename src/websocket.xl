@@ -16,7 +16,7 @@ from "std/io/io" import eprintln
 from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
 from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
 from "github.com/hasirciogluhq/xl-ws" import WebSocket, Role, Settings, settings, Message, WsError, Hello, helloOf, acceptHello,
-    sameOrigin, ServerOptions, Compression, Deflate, Welcome, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR
+    sameOrigin, ServerOptions, Compression, Deflate, Welcome, Carrier, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR
 from "request" import Request
 from "response" import Response, switchProtocols, respond, problem
 from "tunnel" import Tunnel
@@ -175,6 +175,11 @@ export fn webSocket<F>(req: *Request, run: F) -> Response {
 
 export fn webSocket<F>(req: *Request, options: *WebSocketOptions, run: F) -> Response {
     local asked := helloOf(req.head)
+    if req.head.protocol.length() > 0 {          // an extended CONNECT of HTTP/2, which the server routes as a GET
+        asked.carrier = Carrier.Connect
+        asked.method = String("CONNECT")
+        asked.upgrade = req.head.protocol.clone()
+    }
     local offered := ServerOptions { protocols: options.protocols.clone(), compression: options.compression }
     local answer := acceptHello(&asked, &offered, options.allowOrigin)
     if answer.isErr() {
@@ -185,7 +190,7 @@ export fn webSocket<F>(req: *Request, options: *WebSocketOptions, run: F) -> Res
     }
     local welcome := answer.unwrap()
     local out := switchProtocols("websocket", Opening<F>(options, &welcome, run))
-    out.headers.set("Sec-WebSocket-Accept", &welcome.accept)
+    if welcome.accept.length() > 0 { out.headers.set("Sec-WebSocket-Accept", &welcome.accept) }
     if welcome.agreed.protocol.length() > 0 { out.headers.set("Sec-WebSocket-Protocol", &welcome.agreed.protocol) }
     if welcome.extensions.length() > 0 { out.headers.set("Sec-WebSocket-Extensions", &welcome.extensions) }
     return out

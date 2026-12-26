@@ -95,6 +95,12 @@ app.get("/echo", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
 `heartbeatMs` (30 s): a silent client is pinged and then given up. When the server stops, each client gets a close with code
 1001. The connection closes when `run` returns.
 
+The same routes serve HTTP/1.1 and HTTP/2 (RFC 8441). An HTTP/2 client sends a `CONNECT`, which the server routes as the `GET`
+it stands for, so layers and handlers see one method.
+
+Compression is off unless `options.compression` is set. A connection that has sent a compressed message keeps about 400 KiB for
+it, and one that has received one about 40 KiB; `noContextTakeover` keeps no window between messages.
+
 ## Protocol upgrades
 
 `switchProtocols(name, run)` answers 101 and hands the connection to `run(t: *Tunnel)`, or answers 426 to a request that did not
@@ -183,8 +189,8 @@ accepted.
 
 HTTP/2 is served beside HTTP/1.1: with TLS to a client that asks for `h2` (ALPN), without TLS to one that starts with it (prior
 knowledge); `server.http2 = false` turns it off. Each request of a connection runs on a fiber of its own, and a slow one holds up
-no other. `maxStreams` (100) bounds the requests at once on one connection; the body limits hold for each of them. WebSocket
-works over HTTP/1.1 only.
+no other. `maxStreams` (100) bounds the requests at once on one connection; the body limits hold for each of them.
+`switchProtocols` works over HTTP/1.1 only; `webSocket` over both.
 
 `server.limits` bounds what a client may use:
 
