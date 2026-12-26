@@ -1,0 +1,54 @@
+// A request body with its Content-Encoding undone as it is read: what `Decompress` puts between a request and its connection.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import ContentDecoder, HttpError
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "exchange" import Exchange
+
+define PIECE = 16384             // of the coded body asked for at once
+
+export class Unpacker {
+    inner: Exchange
+    decoder: ContentDecoder
+    coded: String
+
+    fn init(self, inner: Exchange, decoder: ContentDecoder) {
+        self.inner = inner
+        self.decoder = decoder
+        self.coded = String()
+    }
+
+    /// The decoded form of a body that is here whole.
+    fn whole(self, data: str) -> Result<String, HttpError> {
+        self.decoder.push(data)?
+        local out := String()
+        while self.decoder.read(&out, PIECE)? > 0 { }
+        self.decoder.finish()?
+        return Result.Ok(out)
+    }
+}
+
+impl Exchange for Unpacker {
+    fn read(self, out: *String, max: usize) -> Result<usize, HttpError> {
+        while true {
+            local made := self.decoder.read(out, max)?
+            if made > 0 { return Result.Ok(made) }
+            self.coded.clear()
+            if self.inner.read(&self.coded, PIECE)? == 0 {
+                self.decoder.finish()?
+                return Result.Ok(0)
+            }
+            self.decoder.push(&self.coded)?
+        }
+        return Result.Ok(0)
+    }
+    // the length the client announced is that of the coded body
+    fn declared(self) -> Option<u64> { return Option.None }
+    fn respond(self, response: *http.Response, body: *String) -> Result<bool, HttpError> { return self.inner.respond(response, body) }
+    fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, HttpError> { return self.inner.start(response, size) }
+    fn write(self, data: str) -> Result<bool, HttpError> { return self.inner.write(data) }
+    fn flush(self) -> Result<bool, HttpError> { return self.inner.flush() }
+    fn finish(self) -> Result<bool, HttpError> { return self.inner.finish() }
+    fn abort(self) { self.inner.abort() }
+}

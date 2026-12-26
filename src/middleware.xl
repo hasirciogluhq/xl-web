@@ -1,8 +1,5 @@
 // Middleware for `Router.use`: functions (`app.use(logger)`) and objects with settings (`app.use(Timeout(5000))`). The usual order, from the
-// outside in: requestId, logger, recover, Cors, RateLimit, Timeout.
-//
-// Compression is not here yet. The coding itself comes with xl-http; its layer here will hold only the policy (media types,
-// minimum size, on or off for a route) and stands last, next to the handler.
+// outside in: requestId, logger, recover, Cors, RateLimit, Timeout, then `Compress` and `Decompress` of `compression.xl`.
 from "std/str/string" import String, split
 from "std/str/fmtspec" import format
 from "std/collections/hashmap" import HashMap

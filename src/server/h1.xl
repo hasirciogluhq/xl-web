@@ -53,6 +53,7 @@ impl Exchange for H1Exchange {
         return self.conn.flush()
     }
 
+    fn flush(self) -> Result<bool, http.HttpError> { return Result.Ok(true) }        // `write` sends at once
     fn finish(self) -> Result<bool, http.HttpError> { return self.conn.finish() }
     fn abort(self) { self.aborted = true }
 }

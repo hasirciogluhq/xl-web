@@ -98,6 +98,14 @@ export class BodyWriter {
         return !self.failed
     }
 
+    /// Sends now what was written and is still held back: a compressed body collects until it is flushed. False when the
+    /// client is gone.
+    fn flush(self) -> bool {
+        if self.failed { return false }
+        if self.io.flush().isErr() { self.failed = true }
+        return !self.failed
+    }
+
     /// Sends a server-sent event (https://html.spec.whatwg.org/multipage/server-sent-events.html); every line of `data` is a line
     /// of it. A line break inside `name` is dropped.
     fn event(self, name: str, data: *String) -> bool {
@@ -121,7 +129,7 @@ export class BodyWriter {
             i++
         }
         out.append("\n")
-        return self.write(&out)
+        return self.write(&out) && self.flush()
     }
 
     /// Gives up the body: the client sees that it is not complete.

@@ -108,6 +108,7 @@ impl Exchange for Unsent {
     fn respond(self, response: *http.Response, body: *String) -> Result<bool, http.HttpError> { return Result.Ok(true) }
     fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, http.HttpError> { return Result.Ok(true) }
     fn write(self, data: str) -> Result<bool, http.HttpError> { return Result.Ok(true) }
+    fn flush(self) -> Result<bool, http.HttpError> { return Result.Ok(true) }
     fn finish(self) -> Result<bool, http.HttpError> { return Result.Ok(true) }
     fn abort(self) { }
 }

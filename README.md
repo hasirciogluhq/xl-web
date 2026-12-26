@@ -145,6 +145,24 @@ whether it was added before or after them.
 | `BodyLimit(max)` | 413 for a larger body |
 | `RateLimit(max, seconds)` | 429 for a client address that asks too often; at most 10000 addresses have a count of their own in a window (`clients`), the others share one |
 
+## Compression
+
+Nothing is compressed or decompressed unless a layer asks for it.
+
+```xl
+app.use(Compress())                              // responses, gzip or deflate by Accept-Encoding
+app.group("/upload").use(Decompress())           // request bodies sent with Content-Encoding
+```
+
+`Compress` codes text-like media types (`types`, by default `COMPRESSIBLE`) of at least `smallest` bytes (1024) at `level` (6).
+Buffered and streamed bodies are coded, a server-sent event is flushed at once, and `w.flush()` flushes a `stream`. `HEAD`,
+ranges, upgraded connections and responses with `Cache-Control: no-transform` go out as they are. `Decompress` holds the decoded
+body to the body limit of the route and answers 415 to a coding it does not read; layers added before it see the coded body.
+
+Do not compress a response that holds a secret together with text an attacker chose: its length can give the secret away
+([BREACH](https://www.breachattack.com/)). Leave such routes out of the group that compresses, or set
+`Cache-Control: no-transform`.
+
 `Files("public")` is a handler for a `*path` route: static files with their media type, `index.html`, `ETag` and `Last-Modified` from the
 size and the time (not the content), `If-None-Match`, `If-Modified-Since`, `HEAD`, one `Range` with `If-Range` (206, 416) and
 `Accept-Ranges`. A file is read in chunks while it is sent, so its size does not matter. A `Response` from `stream` whose `length` is
@@ -210,7 +228,6 @@ expectEq(t, call.send(&app).status, 201)
 
 ## Limits
 
-- Bodies are not compressed or decompressed: `compress` and `Decompress` are gone until xl-http has content coding.
 - Databases are packages of their own.
 - A handler or layer object must not own a `String`, `Vec` or the like, because it is copied for each request. Keep a pointer to it,
   as the closures of `examples/todos.xl` do. Adding one panics at the start of the program.
@@ -227,6 +244,8 @@ expectEq(t, call.send(&app).status, 201)
 | `json.xl` | `Json`, `@jsonable`, `encode`, `decode` |
 | `middleware.xl` | The layers above |
 | `files.xl` | `Files` |
+| `compression.xl` | `Compress`, `Decompress` |
+| `unpack.xl` | A request body decoded as it is read |
 | `multipart.xl` | `Multipart`, `Part` |
 | `tunnel.xl` | `Tunnel` |
 | `websocket.xl` | `webSocket`, `WebSocketOptions`, `WebSocketConnection` |

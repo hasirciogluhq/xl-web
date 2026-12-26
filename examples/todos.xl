@@ -7,7 +7,7 @@
 from "std" import String, Vec, Option, Mutex, mutexLock, mutexUnlock
 from "std/collections/result" import Result
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Problem, Cors, Timeout, Server, jsonable, json, empty, problem
-from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId
+from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, Compress
 
 @jsonable
 class Todo {
@@ -110,6 +110,7 @@ fn copy(t: *Todo) -> Todo {
     app.use(recover)
     app.use(Cors("*"))
     app.use(Timeout(10000))
+    app.use(Compress())
 
     local todos := app.group("/todos")
     todos.get("/", move |req: *Request| s.list(req))

@@ -146,6 +146,8 @@ impl Exchange for H2Stream {
         return self.sendBody(data, false)
     }
 
+    fn flush(self) -> Result<bool, HttpError> { return Result.Ok(true) }             // `write` sends at once
+
     fn finish(self) -> Result<bool, HttpError> {
         if self.gone() { return Result.Err(HttpError.Unusable) }
         if !self.server.conn.takesBody(self.id) { return Result.Ok(true) }

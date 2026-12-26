@@ -1,0 +1,210 @@
+// `Compress` and `Decompress`, on what goes over the wire.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import ContentCoding, ContentEncoder, decodeResponse, Method
+from "std" import String, format
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expectTrue
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, BodyWriter, Compress, Decompress, text, stream, events, bytes,
+    empty
+from "github.com/hasirciogluhq/xl-web/testing" import Call, overWire
+
+fn long() -> String {
+    local out := String()
+    for i in 0..200 { out.append(format("line {} of a text that repeats itself\n", i as u64).asStr()) }
+    return out
+}
+
+fn app() -> Router {
+    local app := Router()
+    app.use(Compress())
+    app.get("/long", |req: *Request| long())
+    app.get("/short", |req: *Request| "short")
+    app.get("/image", |req: *Request| bytes(200, "image/png", long()))
+    app.get("/secret", |req: *Request| -> Response {
+        local r := text(long())
+        r.headers.set("Cache-Control", "no-transform")
+        return r
+    })
+    app.get("/tagged", |req: *Request| -> Response {
+        local r := text(long())
+        r.headers.set("ETag", "\"v1\"")
+        r.headers.set("Accept-Ranges", "bytes")
+        return r
+    })
+    app.get("/events", |req: *Request| events(move |w: *BodyWriter| {
+        w.event("tick", &String("one"))
+        w.event("tick", &String("two"))
+    }))
+    app.get("/pieces", |req: *Request| stream("text/plain", move |w: *BodyWriter| {
+        for i in 0..100 { w.write("a piece of the body\n") }
+    }))
+    app.post("/plain", |req: *Request| String(req.body()))
+    local packed := app.group("/packed")
+    packed.use(Decompress())
+    packed.post("/echo", |req: *Request| String(req.body()))
+    packed.streamed("POST", "/streamed", 100000, |req: *Request| -> String {
+        local all := String()
+        while true {
+            local got := req.read(&all, 512)
+            if got.isErr() { return format("failed {}", got.unwrapErr().status as i64) }
+            if got.unwrap() == 0 { break }
+        }
+        return all
+    })
+    return app
+}
+
+/// A response taken apart: its head, and its body with the chunking undone.
+class Answer {
+    head: String
+    body: String
+
+    fn init(self, head: String, body: String) {
+        self.head = head
+        self.body = body
+    }
+
+    fn has(self, line: str) -> bool { return self.head.contains(line) }
+
+    /// The body with its gzip or deflate coding undone; "?" when it is not whole.
+    fn decoded(self) -> String {
+        local response := http.Response(200)
+        response.headers.add("Content-Encoding", self.has("Content-Encoding: deflate") ? "deflate" : "gzip")
+        local get := Method.Get
+        local decoder := decodeResponse(&get, &response).unwrap().unwrap()
+        decoder.push(&self.body).unwrap()
+        local out := String()
+        while decoder.read(&out, 4096).unwrap() > 0 { }
+        if decoder.finish().isErr() { return String("?") }
+        return out
+    }
+}
+
+fn hexValue(s: str) -> usize {
+    local n: usize = 0
+    for i in 0..s.len {
+        local c := s[i]
+        local digit := c >= b'0' && c <= b'9' ? c - b'0' : (c | 32) - b'a' + 10
+        n = n * 16 + digit as usize
+    }
+    return n
+}
+
+fn ask(app: *Router, head: str, body: str) -> Answer {
+    local request := String(head)
+    request.append("Host: a\r\nConnection: close\r\n")
+    if body.len > 0 { request.append(format("Content-Length: {}\r\n", body.len as u64).asStr()) }
+    request.append("\r\n")
+    request.append(body)
+    local wire := overWire(app, request.asStr())
+    local at := wire.find("\r\n\r\n") as usize
+    local out := Answer(wire.slice(0, at + 2), wire.slice(at + 4, wire.length() - at - 4))
+    if out.has("Transfer-Encoding: chunked") {
+        local plain := String()
+        local i: usize = 0
+        while i < out.body.length() {
+            local end := i
+            while out.body.at(end) != b'\r' { end++ }
+            local n := hexValue(out.body.asStr()[i..end])
+            if n == 0 { break }
+            plain.append(out.body.asStr()[end + 2..end + 2 + n])
+            i = end + 2 + n + 2
+        }
+        out.body = plain
+    }
+    return out
+}
+
+fn get(app: *Router, path: str, accept: str) -> Answer {
+    local head := format("GET {} HTTP/1.1\r\n", path)
+    if accept.len > 0 { head.append(format("Accept-Encoding: {}\r\n", accept).asStr()) }
+    return ask(app, head.asStr(), "")
+}
+
+fn coded(t: *T) {
+    local a := app()
+    local r := get(&a, "/long", "gzip, deflate, br")
+    expectTrue(t, r.has("Content-Encoding: gzip") && r.has("Vary: Accept-Encoding"))
+    expectTrue(t, r.body.length() < long().length() / 4)
+    expectEqStr(t, r.decoded().asStr(), long().asStr())
+    local other := get(&a, "/long", "deflate")
+    expectTrue(t, other.has("Content-Encoding: deflate"))
+    expectEqStr(t, other.decoded().asStr(), long().asStr())
+    // the encoder of the thread is used again
+    expectEqStr(t, get(&a, "/long", "gzip").decoded().asStr(), long().asStr())
+}
+
+fn leftAlone(t: *T) {
+    local a := app()
+    for accept in ["", "br", "gzip;q=0"] {
+        local r := get(&a, "/long", *accept)
+        expectTrue(t, !r.has("Content-Encoding") && r.body.equals(&long()))
+    }
+    expectTrue(t, !get(&a, "/short", "gzip").has("Content-Encoding"))
+    expectTrue(t, !get(&a, "/image", "gzip").has("Content-Encoding"))
+    expectTrue(t, !get(&a, "/secret", "gzip").has("Content-Encoding"))
+    local head := ask(&a, "HEAD /long HTTP/1.1\r\nAccept-Encoding: gzip\r\n", "")
+    expectTrue(t, !head.has("Content-Encoding") && head.body.length() == 0)
+    local tagged := get(&a, "/tagged", "gzip")
+    expectTrue(t, tagged.has("ETag: W/\"v1\"") && !tagged.has("Accept-Ranges"))
+}
+
+fn streamed(t: *T) {
+    local a := app()
+    local pieces := get(&a, "/pieces", "gzip")
+    expectTrue(t, pieces.has("Content-Encoding: gzip"))
+    expectEq(t, pieces.decoded().length() as i64, 2000)
+    local sent := get(&a, "/events", "gzip")
+    expectTrue(t, sent.has("Content-Encoding: gzip"))
+    expectEqStr(t, sent.decoded().asStr(), "event: tick\ndata: one\n\nevent: tick\ndata: two\n\n")
+    // each event is flushed: the coded bytes end a block after the first one
+    expectTrue(t, sent.body.contains("\x00\x00\xff\xff"))
+}
+
+fn gzipped(text: str) -> String {
+    local encoder := ContentEncoder(ContentCoding.Gzip)
+    local out := String()
+    encoder.write(text, &out)
+    encoder.finish(&out)
+    return out
+}
+
+fn post(app: *Router, path: str, coding: str, body: str) -> Answer {
+    return ask(app, format("POST {} HTTP/1.1\r\nContent-Encoding: {}\r\n", path, coding).asStr(), body)
+}
+
+fn decoded(t: *T) {
+    local a := app()
+    local body := gzipped(long().asStr())
+    for path in ["/packed/echo", "/packed/streamed"] {
+        local r := post(&a, *path, "gzip", body.asStr())
+        expectTrue(t, r.has("200 OK") && r.body.equals(&long()))
+        local broken := post(&a, *path, "gzip", body.asStr()[0..body.length() - 4])
+        expectTrue(t, broken.has("400 Bad Request") || broken.body.equals("failed 400"))
+    }
+    // a layer only where it was asked for
+    expectTrue(t, post(&a, "/plain", "gzip", body.asStr()).body.equals(&body))
+    local unknown := post(&a, "/packed/echo", "br", "x")
+    expectTrue(t, unknown.has("415 Unsupported Media Type") && unknown.has("Accept-Encoding: gzip, deflate"))
+}
+
+/// Two megabytes that travel as a few kilobytes stop at the body limit.
+fn bombs(t: *T) {
+    local a := app()
+    local zeros := String()
+    for i in 0..2097152 { zeros.push(b'0') }
+    local bomb := gzipped(zeros.asStr())
+    expectTrue(t, bomb.length() < 20000)
+    expectTrue(t, post(&a, "/packed/echo", "gzip", bomb.asStr()).has("413 Content Too Large"))
+    expectTrue(t, post(&a, "/packed/streamed", "gzip", bomb.asStr()).body.equals("failed 413"))
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "responses are coded as the client accepts", coded)
+    test(&s, "what must not be coded is left alone", leftAlone)
+    test(&s, "streams and server-sent events", streamed)
+    test(&s, "request bodies are decoded where asked", decoded)
+    test(&s, "decompression bombs stop at the limit", bombs)
+    return suiteRun(&s)
+}

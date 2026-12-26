@@ -6,7 +6,7 @@
 //
 // What belongs to one request lives here and never in a thread local: the fibers of a thread share those.
 import * as http from "github.com/hasirciogluhq/xl-http"
-from "github.com/hasirciogluhq/xl-http" import Method, HttpError
+from "github.com/hasirciogluhq/xl-http" import Method, HttpError, ContentDecoder
 from "std/str/string" import String, trim, split
 from "std/str/fmtspec" import format
 from "std/str/num" import toI64
@@ -18,6 +18,7 @@ from "std/encoding/jsonfull" import jsonValid
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
 from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
 from "exchange" import Exchange
+from "unpack" import Unpacker
 from "target" import rawPath, rawQuery, isEncoded, decode, lookup
 from "json" import Json, decode as decodeJson
 from "response" import Held, hold, release, Problem, problem
@@ -47,7 +48,8 @@ export class Request {
     values: Vec<str>         // raw from the router until `decodeValues`
     owned: Vec<String>       // the values that had to be decoded
     notes: Vec<*Note>
-    cleanPath: String        // the path when it had to be decoded
+    unpacker: *Unpacker      // nil unless the body is decoded
+    cleanPath: String       // the path when it had to be decoded
     encoded: bool
     data: String             // the body, once loaded
     loaded: bool
@@ -65,6 +67,7 @@ export class Request {
         self.values = Vec<str>()
         self.owned = Vec<String>()
         self.notes = Vec<*Note>()
+        self.unpacker = nil
         local path := rawPath(head.target.asStr())
         self.encoded = isEncoded(path)
         self.cleanPath = self.encoded ? decode(path, false, true) : String()
@@ -77,6 +80,23 @@ export class Request {
 
     fn drop(self) {
         for n in self.notes { delete *n }
+        if self.unpacker != nil { delete self.unpacker }
+    }
+
+    /// Reads the body through `decoder` from now on; a body that was taken in already is decoded here. What `Decompress`
+    /// does, before the body was read in pieces.
+    fn unpack(self, decoder: ContentDecoder) -> Result<bool, Problem> {
+        if self.unpacker != nil || self.received > 0 { return Result.Err(problem(500, "the body was already read")) }
+        decoder.maxCoded = self.limit
+        self.unpacker = new Unpacker(self.io, decoder)
+        if !self.loaded {
+            self.io = self.unpacker
+            return Result.Ok(true)
+        }
+        local plain := self.unpacker.whole(self.data.asStr())
+        if plain.isErr() { return Result.Err(unreadable(plain.unwrapErr())) }
+        self.replaceBody(plain.unwrap())
+        return Result.Ok(true)
     }
 
     fn method(self) -> str {
@@ -306,6 +326,8 @@ impl BodySource for Request {
 fn unreadable(error: http.HttpError) -> Problem {
     switch error {
         case HttpError.BodyTooLarge { return problem(413, "the body is too large") }
+        case HttpError.DecodedTooLarge { return problem(413, "the decoded body is too large") }
+        case HttpError.BadContent(what) { return problem(400, "the coded body is broken") }
         case HttpError.Io(code) {
             if code == ERR_TIMED_OUT { return problem(408, "the body came too slowly") }
             return problem(400, "the body did not arrive")

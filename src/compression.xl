@@ -1,0 +1,242 @@
+// The compression layers: which responses are coded and which request bodies are decoded. The coding itself is that of xl-http.
+//
+//     app.use(Compress())                          // responses; or on one `group`
+//     app.group("/upload").use(Decompress())       // request bodies, only where asked for
+//
+// Compressing a response that holds both a secret and text an attacker chose lets the length give the secret away (BREACH):
+// do not compress such a response. `Cache-Control: no-transform` on a response keeps it as it is.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import ContentCoding, ContentEncoder, HttpError, encodingFor, decodeRequest,
+    DEFAULT_SMALLEST_CODED
+from "std/str/string" import String, split
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext        // not named here, but xlc rc.19 needs it for the generic call
+from "exchange" import Exchange
+from "request" import Request
+from "response" import Response, BodyWriter, hold, release, problem, respond
+from "router" import Next
+from "unpack" import Unpacker
+
+/// The media types that are text and shrink well. `type/*` and `*+suffix` stand for many.
+export define COMPRESSIBLE = "text/*, application/json, application/javascript, application/xml, application/wasm, image/svg+xml, *+json, *+xml"
+
+define SPARE = 4                 // idle encoders a thread keeps; each takes about 400 KiB
+
+/// Codes responses the client accepts coded (gzip or deflate). Off unless it is used.
+export class Compress {
+    smallest: u64               // shorter bodies of a known length go out as they are
+    level: i32                  // 0, fastest, to 9, smallest
+    types: str                  // media types worth coding, as `COMPRESSIBLE`; a literal
+
+    fn init(self) {
+        self.smallest = DEFAULT_SMALLEST_CODED
+        self.level = 6
+        self.types = COMPRESSIBLE
+    }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        local r := next.run(req)
+        // a connection that is taken over is not an HTTP body
+        if r.switched != nil || !matchesType(self.types, r.header("Content-Type")) { return r }
+        local length: Option<u64> = Option.None
+        if r.stream == nil { length = Option.Some(r.body.length() as u64) } else if r.length >= 0 { length = Option.Some(r.length as u64) }
+        local probe := http.Response(r.status as u16)
+        swapHeaders(&probe, &r)
+        local coding := encodingFor(req.head, &probe, length, self.smallest)
+        swapHeaders(&probe, &r)
+        if coding.isNone() { return r }
+        r.headers.remove("accept-ranges")           // ranges would be of the uncoded bytes
+        if r.stream == nil {
+            local body := String()
+            local borrowed := Borrowed(coding.unwrap(), self.level)
+            borrowed.spare.encoder.write(&r.body, &body)
+            borrowed.spare.encoder.finish(&body)
+            r.body = body
+        } else {
+            local coded := CodedBody(r.stream, r.write, r.free, coding.unwrap(), self.level)
+            r.stream = hold(coded)
+            r.write = writeCoded
+            r.free = release<CodedBody>
+            r.length = -1
+        }
+        return r
+    }
+}
+
+/// Decodes request bodies sent with `Content-Encoding: gzip` or `deflate`, up to the body limit of the route, both coded and
+/// decoded. Another coding is a 415.
+export class Decompress {
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        if req.header("Content-Encoding").len == 0 { return next.run(req) }
+        local got := decodeRequest(req.head, req.limit)
+        if got.isErr() { return respond(problem(400, "the content codings of the body cannot be read")) }
+        local decoder := got.unwrap()
+        local rest := req.header("Content-Encoding")
+        if rest.len > 0 && !String(rest).equalsIgnoreCase("identity") {
+            local refused := respond(problem(415, "the body has a content coding that is not read"))
+            refused.headers.set("Accept-Encoding", "gzip, deflate")
+            return refused
+        }
+        if decoder.isSome() {
+            local unpacked := req.unpack(decoder.unwrap())
+            if unpacked.isErr() { return respond(unpacked.unwrapErr()) }
+        }
+        return next.run(req)
+    }
+}
+
+fn swapHeaders(a: *http.Response, r: *Response) {
+    local mine := __builtin_read(&r.headers)
+    __builtin_write(&r.headers, __builtin_read(&a.headers))
+    __builtin_write(&a.headers, mine)
+}
+
+/// Whether the media type of `contentType` is one of the list `types`.
+fn matchesType(types: str, contentType: str) -> bool {
+    local whole := String(contentType)
+    local at := whole.find(";")
+    local media := (at < 0 ? whole.clone() : whole.slice(0, at as usize)).trim().toLowerAscii()
+    if media.length() == 0 { return false }
+    for entry in split(types, ",") {
+        local want := entry.trim()
+        if want.startsWith("*+") {
+            local suffix := want.slice(1, want.length() - 1)
+            if media.endsWith(suffix.asStr()) { return true }
+        } else if want.endsWith("/*") {
+            local family := want.slice(0, want.length() - 1)
+            if media.startsWith(family.asStr()) { return true }
+        } else if media.equals(&want) {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- encoders ------------------------------------------------------------------------------------
+
+class Spare {
+    coding: ContentCoding
+    level: i32
+    encoder: ContentEncoder
+
+    fn init(self, coding: ContentCoding, level: i32) {
+        self.coding = coding
+        self.level = level
+        self.encoder = ContentEncoder(coding, level)
+    }
+}
+
+/// The idle encoders of this thread. A fiber never changes threads.
+@threadLocal global spares: *Vec<*Spare> = nil
+
+/// An encoder for one body: taken from the thread, or made, and given back when it goes.
+class Borrowed {
+    spare: *Spare
+
+    fn init(self, coding: ContentCoding, level: i32) {
+        self.spare = nil
+        if spares == nil { spares = new Vec<*Spare>() }
+        for i in 0..spares.length() {
+            local s := *spares.get(i)
+            if s.coding != coding || s.level != level { continue }
+            local taken := spares.swapRemove(i)
+            self.spare = s
+            break
+        }
+        if self.spare == nil { self.spare = new Spare(coding, level) }
+    }
+
+    fn drop(self) {
+        if self.spare == nil { return }
+        if spares.length() >= SPARE {
+            delete self.spare
+            return
+        }
+        self.spare.encoder.reset()
+        spares.push(self.spare)
+    }
+}
+
+// ---- streamed bodies -----------------------------------------------------------------------------
+
+/// What a coded streaming body writes to: the encoder, then what the response went to before.
+class Coding {
+    io: Exchange
+    encoder: *ContentEncoder
+    out: String
+
+    fn init(self, io: Exchange, encoder: *ContentEncoder) {
+        self.io = io
+        self.encoder = encoder
+        self.out = String()
+    }
+
+    fn pass(self) -> Result<bool, HttpError> {
+        if self.out.length() == 0 { return Result.Ok(true) }
+        local sent := self.io.write(self.out.asStr())
+        self.out.clear()
+        return sent
+    }
+}
+
+impl Exchange for Coding {
+    fn read(self, out: *String, max: usize) -> Result<usize, HttpError> { return self.io.read(out, max) }
+    fn declared(self) -> Option<u64> { return self.io.declared() }
+    fn respond(self, response: *http.Response, body: *String) -> Result<bool, HttpError> { return self.io.respond(response, body) }
+    fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, HttpError> { return self.io.start(response, size) }
+    fn write(self, data: str) -> Result<bool, HttpError> {
+        self.encoder.write(data, &self.out)?
+        return self.pass()
+    }
+    fn flush(self) -> Result<bool, HttpError> {
+        self.encoder.flush(&self.out)?
+        self.pass()?
+        return self.io.flush()
+    }
+    fn finish(self) -> Result<bool, HttpError> {
+        self.encoder.finish(&self.out)?
+        return self.pass()
+    }
+    fn abort(self) { self.io.abort() }
+}
+
+/// The streaming body of a response, coded on its way out. It owns the body it wraps.
+class CodedBody {
+    inner: *void
+    write: fn(*void, *BodyWriter)
+    free: fn(*void)
+    coding: ContentCoding
+    level: i32
+
+    fn init(self, inner: *void, write: fn(*void, *BodyWriter), free: fn(*void), coding: ContentCoding, level: i32) {
+        self.inner = inner
+        self.write = write
+        self.free = free
+        self.coding = coding
+        self.level = level
+    }
+
+    fn drop(self) {
+        if self.inner == nil { return }
+        local free := self.free
+        free(self.inner)
+    }
+
+    fn run(self, out: *BodyWriter) {
+        local borrowed := Borrowed(self.coding, self.level)
+        local coding := Coding(out.io, &borrowed.spare.encoder)
+        local io: Exchange = &coding
+        local w := BodyWriter(io)
+        local write := self.write
+        write(self.inner, &w)
+        // a body that was given up must not end like a whole one
+        if w.failed || io.finish().isErr() { out.abort() }
+    }
+}
+
+fn writeCoded(at: *void, w: *BodyWriter) {
+    local body := at as *CodedBody              // the only field of a Held
+    body.run(w)
+}

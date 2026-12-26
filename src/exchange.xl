@@ -16,6 +16,8 @@ export interface Exchange {
     fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, http.HttpError>
     /// Sends a part of the body now.
     fn write(self, data: str) -> Result<bool, http.HttpError>
+    /// Sends what was written and is still held back, as an encoder does.
+    fn flush(self) -> Result<bool, http.HttpError>
     fn finish(self) -> Result<bool, http.HttpError>
     /// Gives up a response that cannot be completed, so that the client does not take it for a whole one.
     fn abort(self)

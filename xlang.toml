@@ -5,7 +5,7 @@ root = "src"
 
 [dependencies]
 "github.com/hasirciogluhq/xl-fiber" = "v0.5.0"
-"github.com/hasirciogluhq/xl-http" = "v0.3.0"
+"github.com/hasirciogluhq/xl-http" = "v0.4.0"
 "github.com/hasirciogluhq/xl-signal" = "v0.1.0"
 "github.com/hasirciogluhq/xl-ws" = "v0.1.0"
 "github.com/hasirciogluhq/xl-xls" = "v0.4.0"    # the tests trust their own certificate with it
