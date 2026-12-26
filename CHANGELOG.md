@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-web/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* Server.maxBody and Decompress for gzip request bodies ([#10](https://github.com/hasirciogluhq/xl-web/issues/10)) ([3c52bc2](https://github.com/hasirciogluhq/xl-web/commit/3c52bc27021d48073142543ab533e9fb93754ca4))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-web/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
