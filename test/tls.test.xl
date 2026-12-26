@@ -44,10 +44,11 @@ fn requests(ctx: *FiberContext, t: *T) {
     local answer := talk(&c, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     expectTrue(t, answer.startsWith("HTTP/1.1 200 OK"))
     expectTrue(t, answer.endsWith("\r\n\r\nsecret 127.0.0.1"))
-    expectTrue(t, nowMs() - start < 250)
+    // answered long before the silent client's deadline; `localhost` may try ::1 first, which takes its time on Windows
+    expectTrue(t, nowMs() - start < 2500)
     local nothing := String()
     silent.readAll(&nothing)
-    expectTrue(t, nowMs() - start >= 250 && nowMs() - start < 3000)
+    expectTrue(t, nowMs() - start >= 2900 && nowMs() - start < 8000)
 
     // two requests on one connection, the second sent before the first is answered
     local both := connectTls(ctx, String("localhost"), port).unwrap()
@@ -95,7 +96,7 @@ fn https(t: *T) {
     server.port = 0
     server.threads = 1
     server.signals = false
-    server.limits.handshakeTimeoutMs = 300
+    server.limits.handshakeTimeoutMs = 3000
     server.useTls(certificate.asStr(), key.asStr())
     current = server
     server.onListen = fn(s: *Server) {
