@@ -71,6 +71,30 @@ app.streamed("POST", "/upload", 1073741824, |req: *Request| -> Result<String, Pr
 
 A response body is streamed with `stream` or `events`.
 
+## WebSocket
+
+`webSocket(req, run)` answers the handshake and calls `run(ws: *WebSocketConnection)` with `receive`, `sendText`,
+`sendBinary`, `ping` and `close`; it speaks through [xl-ws](https://github.com/hasirciogluhq/xl-ws).
+
+```xl
+app.get("/echo", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
+    while true {
+        local got := ws.receive()
+        if got.isErr() { return }
+        local message := got.unwrap()
+        switch message {
+            case Message.Text(text) { if ws.sendText(&text).isErr() { return } }
+            case Message.Binary(data) { if ws.sendBinary(&data).isErr() { return } }
+            case Message.Ping, Message.Pong, Message.Close { }
+        }
+    }
+}))
+```
+
+`WebSocketOptions` sets the subprotocols, compression, message limits, the allowed `Origin` (by default that of the `Host`) and
+`heartbeatMs` (30 s): a silent client is pinged and then given up. When the server stops, each client gets a close with code
+1001. The connection closes when `run` returns.
+
 ## Protocol upgrades
 
 `switchProtocols(name, run)` answers 101 and hands the connection to `run(t: *Tunnel)`, or answers 426 to a request that did not
@@ -198,6 +222,7 @@ expectEq(t, call.send(&app).status, 201)
 | `files.xl` | `Files` |
 | `multipart.xl` | `Multipart`, `Part` |
 | `tunnel.xl` | `Tunnel` |
+| `websocket.xl` | `webSocket`, `WebSocketOptions`, `WebSocketConnection` |
 | `exchange.xl` | What a request and its response travel over |
 | `target.xl` | The path and the query of a request target |
 | `server.xl` | `Server`, `serve` |

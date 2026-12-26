@@ -6,7 +6,7 @@ from "std/collections/result" import Result
 from "std/collections/option" import Option
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TlsStream
-from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
+from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT, ERR_CANCELLED
 from "../tunnel" import TunnelControl
 from "limits" import ServerLimits
 
@@ -50,6 +50,7 @@ export class Link {
     phase: Phase
     budget: i64                 // of waiting left for the head or the body
     tunnelMs: i64               // for one read of a tunnel; 0: no limit
+    reading: bool               // a tunnel waits for the client; `stop` cancels it then
     out: String                 // the piece being written
 
     fn init(self, socket: Socket, ctx: *FiberContext, limits: *ServerLimits, closing: *bool) {
@@ -60,6 +61,7 @@ export class Link {
         self.phase = Phase.Idle
         self.budget = 0
         self.tunnelMs = 0
+        self.reading = false
         self.out = String()
     }
 
@@ -108,12 +110,18 @@ export class Link {
 
 impl http.ByteStream for Link {
     fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.phase == Phase.Tunnel {
+            if self.closing != nil && *self.closing { return Result.Err(ERR_CANCELLED) }
+            self.reading = true
+            defer self.reading = false
+            return self.receive(into, max, self.tunnelMs)
+        }
         local ms := self.allowance()
         local start := nowMs()
         local got := self.receive(into, max, ms)
         if self.phase == Phase.Idle {
             if got.isOk() && got.unwrap() > 0 { self.expect(Phase.Head) }
-        } else if self.phase != Phase.Tunnel {
+        } else {
             self.budget -= nowMs() - start
         }
         return got
@@ -139,4 +147,5 @@ impl http.ByteStream for Link {
 impl TunnelControl for Link {
     fn readTimeout(self, ms: i64) { self.tunnelMs = ms }
     fn stopping(self) -> bool { return self.closing != nil && *self.closing }
+    fn hangUp(self) { self.linger() }
 }

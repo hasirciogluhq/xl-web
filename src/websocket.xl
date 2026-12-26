@@ -1,0 +1,192 @@
+// WebSocket routes on xl-ws: the handshake as a response, then the socket with a heartbeat and a goodbye when the server stops.
+//
+//     app.get("/echo", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
+//         while true {
+//             switch ws.receive() {
+//                 case Result.Ok(message) { ... ws.sendText("...") }
+//                 case Result.Err(_) { return }
+//             }
+//         }
+//     }))
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/io/io" import eprintln
+from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
+from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
+from "github.com/hasirciogluhq/xl-ws" import WebSocket, Role, Settings, settings, Message, WsError, Hello, helloOf, acceptHello,
+    sameOrigin, ServerOptions, Compression, Deflate, Welcome, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR
+from "request" import Request
+from "response" import Response, switchProtocols, respond, problem
+from "tunnel" import Tunnel
+
+export class WebSocketOptions {
+    /// The subprotocols the route speaks, the preferred one first.
+    protocols: Vec<String>
+    /// None declines permessage-deflate.
+    compression: Option<Compression>
+    /// The largest messages and frames the client may send.
+    limits: Settings
+    /// After this long without a byte from the client it is pinged, and after as long again it is given up. 0: never.
+    heartbeatMs: i64
+    /// Which `Origin` may connect. The default takes a request without one, or one of the same host and port.
+    allowOrigin: fn(*Hello) -> bool
+
+    fn init(self) {
+        self.protocols = Vec<String>()
+        self.compression = Option.None
+        self.limits = settings()
+        self.heartbeatMs = 30000
+        self.allowOrigin = sameOrigin
+    }
+}
+
+/// An open WebSocket, used by the fiber of its connection only. When the server stops, the client is told (1001) and `receive`
+/// and the sends fail with `WsError.Closed`.
+export class WebSocketConnection {
+    tunnel: *Tunnel
+    socket: WebSocket
+    /// The chosen subprotocol, "" for none.
+    protocol: String
+    heartbeatMs: i64
+    gone: bool                  // the goodbye of a stopping server was said
+
+    fn init(self, tunnel: *Tunnel, limits: Settings, deflate: Option<Deflate>, protocol: String, heartbeatMs: i64) {
+        self.tunnel = tunnel
+        self.socket = WebSocket(tunnel.stream, Role.Server, limits, deflate)
+        self.protocol = protocol
+        self.heartbeatMs = heartbeatMs
+        self.gone = false
+    }
+
+    /// The next message; pings are answered already. `Io(ERR_TIMED_OUT)` means the client stopped answering.
+    fn receive(self) -> Result<Message, WsError> {
+        if self.leaving() { return Result.Err(WsError.Closed) }
+        self.tunnel.control.readTimeout(self.heartbeatMs)
+        local pinged := false
+        local seen: u64 = 0
+        while true {
+            local got := self.socket.receive()
+            if got.isOk() { return got }
+            local error := got.unwrapErr()
+            if self.leaving() { return Result.Err(WsError.Closed) }
+            switch error {
+                case WsError.Io(code) {
+                    if code == ERR_TIMED_OUT && !(pinged && self.socket.framesReceived() == seen) {
+                        seen = self.socket.framesReceived()
+                        pinged = true
+                        if self.socket.ping(&String()).isOk() { continue }
+                    }
+                    return Result.Err(WsError.Io(code))
+                }
+                default { return Result.Err(error) }
+            }
+        }
+        return Result.Err(WsError.Closed)
+    }
+
+    fn sendText(self, text: str) -> Result<bool, WsError> { return self.sendText(&String(text)) }
+
+    fn sendText(self, text: *String) -> Result<bool, WsError> {
+        if self.leaving() { return Result.Err(WsError.Closed) }
+        return self.socket.sendText(text)
+    }
+
+    fn sendBinary(self, data: *String) -> Result<bool, WsError> {
+        if self.leaving() { return Result.Err(WsError.Closed) }
+        return self.socket.sendBinary(data)
+    }
+
+    /// Starts the close handshake; `receive` then gives the answer of the client.
+    fn close(self, code: u16, reason: str) -> Result<bool, WsError> { return self.socket.close(code, &String(reason)) }
+
+    /// Whether the server is stopping; a handler that waits for something else than the socket looks here.
+    fn isStopping(self) -> bool { return self.tunnel.control.stopping() }
+
+    /// Says goodbye when the server is stopping; true from then on.
+    fn leaving(self) -> bool {
+        if !self.gone && self.tunnel.control.stopping() {
+            self.gone = true
+            self.farewell(CLOSE_GOING_AWAY)
+        }
+        return self.gone
+    }
+
+    /// Closes with `code` if that is still to be done and waits a moment for the client to be done too. It works on a fiber
+    /// that was cancelled, as that of a stopping server is: the waiting is done by a new one.
+    fn farewell(self, code: u16) {
+        if self.socket.isClosed() { return }
+        local ctx := self.tunnel.ctx
+        if ctx == nil {
+            self.goodbye(code)
+            return
+        }
+        local me := self
+        ctx.shield(|| {
+            local group := TaskGroup(ctx)
+            group.spawn(move || { me.goodbye(code) })
+            group.wait()
+        })
+    }
+
+    fn goodbye(self, code: u16) {
+        if self.socket.isOpen() && self.socket.close(code, &String()).isErr() { return }
+        self.tunnel.control.hangUp()
+    }
+}
+
+/// What is kept from the handshake until the 101 is sent: then it runs the handler on the connection.
+class Opening<F> {
+    limits: Settings
+    deflate: Option<Deflate>
+    protocol: String
+    heartbeatMs: i64
+    run: F
+
+    fn init(self, options: *WebSocketOptions, welcome: *Welcome, run: F) {
+        self.limits = options.limits
+        self.deflate = welcome.agreed.deflate
+        self.protocol = welcome.agreed.protocol.clone()
+        self.heartbeatMs = options.heartbeatMs
+        __builtin_write(&self.run, run)
+    }
+
+    fn ()(self, tunnel: *Tunnel) {
+        local ws := WebSocketConnection(tunnel, self.limits, self.deflate, self.protocol.clone(), self.heartbeatMs)
+        local code: u16 = CLOSE_NORMAL
+        try {
+            local run := self.run
+            run(&ws)
+        } catch message {
+            eprintln("xl-web: panic in a WebSocket handler: {}", message)
+            code = CLOSE_INTERNAL_ERROR
+        }
+        if !ws.leaving() { ws.farewell(code) }
+    }
+}
+
+/// The answer of a route that opens a WebSocket: a 101 and then `run(ws: *WebSocketConnection)`, or the status that says why
+/// the request is not taken. The connection closes when `run` returns. `run` outlives the handler: make it with `move ||`.
+export fn webSocket<F>(req: *Request, run: F) -> Response {
+    local options := WebSocketOptions()
+    return webSocket(req, &options, run)
+}
+
+export fn webSocket<F>(req: *Request, options: *WebSocketOptions, run: F) -> Response {
+    local asked := helloOf(req.head)
+    local offered := ServerOptions { protocols: options.protocols.clone(), compression: options.compression }
+    local answer := acceptHello(&asked, &offered, options.allowOrigin)
+    if answer.isErr() {
+        local refused := answer.unwrapErr()
+        local out := respond(problem(refused.status as i32, refused.reason.clone()))
+        if refused.status == 426 { out.headers.set("Sec-WebSocket-Version", "13") }
+        return out
+    }
+    local welcome := answer.unwrap()
+    local out := switchProtocols("websocket", Opening<F>(options, &welcome, run))
+    out.headers.set("Sec-WebSocket-Accept", &welcome.accept)
+    if welcome.agreed.protocol.length() > 0 { out.headers.set("Sec-WebSocket-Protocol", &welcome.agreed.protocol) }
+    if welcome.extensions.length() > 0 { out.headers.set("Sec-WebSocket-Extensions", &welcome.extensions) }
+    return out
+}

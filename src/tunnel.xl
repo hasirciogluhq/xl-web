@@ -6,8 +6,12 @@ from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
 export interface TunnelControl {
     /// How long each read may wait, in milliseconds; 0 for no limit. A read that ran out of time may be repeated.
     fn readTimeout(self, ms: i64)
-    /// Whether the server is stopping: waits end early, and what is left to do is to say goodbye.
+    /// Whether the server is stopping: a read that waits is cancelled and later ones fail, so what is left to do is to say
+    /// goodbye.
     fn stopping(self) -> bool
+    /// Says that nothing more is sent and drops what the client still sends, for a moment: closing without this can reset
+    /// the connection and lose the last bytes sent.
+    fn hangUp(self)
 }
 
 /// The raw stream of a taken connection. The handler runs on the fiber of the connection; the connection closes when it returns.

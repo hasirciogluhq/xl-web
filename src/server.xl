@@ -140,7 +140,7 @@ class Worker {
         self.room.release()                     // wakes a loop that waits for room
         local s := self.sessions
         while s != nil {
-            if s.link == nil || s.link.phase == Phase.Idle || s.link.phase == Phase.Tunnel { s.task.cancel() }
+            if s.link == nil || s.link.phase == Phase.Idle || (s.link.phase == Phase.Tunnel && s.link.reading) { s.task.cancel() }
             s = s.next
         }
     }

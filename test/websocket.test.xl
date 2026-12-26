@@ -1,0 +1,237 @@
+// Upgrades over loopback: a small protocol of its own, then WebSocket from the handshake to the goodbye of a stopping server.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Vec, Result, Option, format, threadStart, threadJoin, Thread
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-ws" import WebSocket, Role, settings, ByteStream
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, Tunnel, switchProtocols, webSocket, WebSocketOptions,
+    WebSocketConnection, Message
+from "github.com/hasirciogluhq/xl-web/testing" import overWire
+from "std" import panic
+
+global port: u16
+global checks: *T
+global client: Thread
+global current: *Server
+global served: i64 = 0
+global body: fn(*FiberContext, *T)
+
+class Wire { tcp: TcpStream
+    fn init(self, tcp: TcpStream) { self.tcp = tcp }
+}
+
+impl ByteStream for Wire {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> { return self.tcp.read(into, max) }
+    fn write(self, data: str) -> Result<usize, i32> {
+        local piece := String(data)
+        return self.tcp.write(&piece)
+    }
+}
+
+/// Reads until `end` came.
+fn until(tcp: *TcpStream, end: str) -> String {
+    local all := String()
+    local piece := String()
+    while !all.contains(end) {
+        piece.clear()
+        local got := tcp.read(&piece, 1)
+        if got.isErr() || got.unwrap() == 0 { break }
+        all.append(&piece)
+    }
+    return all
+}
+
+fn handshake(tcp: *TcpStream, path: str, extra: str) -> String {
+    tcp.write(format("GET {} HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\n", path, extra))
+    return until(tcp, "\r\n\r\n")
+}
+
+fn open(ctx: *FiberContext, t: *T, path: str, extra: str) -> Wire {
+    local tcp := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    local head := handshake(&tcp, path, extra)
+    expectTrue(t, head.startsWith("HTTP/1.1 101 "))
+    expectTrue(t, head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+    return Wire(tcp)
+}
+
+/// The next message of the server as text: its kind and its content.
+fn next(ws: *WebSocket) -> String {
+    local got := ws.receive()
+    if got.isErr() { return String("error") }
+    local message := got.unwrap()
+    switch message {
+        case Message.Text(text) { return format("text {}", &text) }
+        case Message.Binary(data) { return format("binary {}", data.length() as u64) }
+        case Message.Ping(_) { return String("ping") }
+        case Message.Pong(_) { return String("pong") }
+        case Message.Close(close) {
+            switch close {
+                case Option.Some(frame) { return format("close {}", frame.code as u64) }
+                case Option.None { return String("close") }
+            }
+        }
+    }
+}
+
+fn echo(ws: *WebSocketConnection, room: str) {
+    while true {
+        local got := ws.receive()
+        if got.isErr() { break }
+        local message := got.unwrap()
+        switch message {
+            case Message.Text(text) {
+                if text.equals("bye") { return }
+                if text.equals("panic") { panic("on purpose") }
+                local answer := format("{}: {}", room, &text)
+                if ws.sendText(&answer).isErr() { break }
+            }
+            case Message.Binary(data) { if ws.sendBinary(&data).isErr() { break } }
+            case Message.Ping, Message.Pong, Message.Close { }
+        }
+    }
+    served++
+}
+
+fn app() -> Router {
+    local routes := Router()
+    routes.get("/", |req: *Request| "ok")
+    routes.get("/echo/:room", |req: *Request| {
+        local options := WebSocketOptions()
+        options.protocols.push(String("chat"))
+        return webSocket(req, &options, move |ws: *WebSocketConnection| { echo(ws, req.param("room")) })
+    })
+    routes.get("/beat", |req: *Request| {
+        local options := WebSocketOptions()
+        options.heartbeatMs = 200
+        return webSocket(req, &options, |ws: *WebSocketConnection| { echo(ws, "beat") })
+    })
+    routes.get("/push", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
+        while ws.sendText("tick").isOk() { ws.tunnel.ctx.sleepFor(50) }
+        served++
+    }))
+    routes.get("/lines", |req: *Request| switchProtocols("lines", |tunnel: *Tunnel| {
+        local piece := String()
+        while true {
+            piece.clear()
+            local got := tunnel.stream.read(&piece, 1024)
+            if got.isErr() || got.unwrap() == 0 { break }
+            tunnel.stream.write(piece.asStr())
+        }
+        if tunnel.control.stopping() { served++ }
+    }))
+    return routes
+}
+
+fn protocols(ctx: *FiberContext, t: *T) {
+    // bytes sent right behind the request belong to the new protocol
+    local raw := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    raw.write(String("GET /lines HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: lines\r\n\r\nearly\n"))
+    local head := until(&raw, "\r\n\r\n")
+    expectTrue(t, head.startsWith("HTTP/1.1 101 ") && head.contains("Upgrade: lines\r\n"))
+    expectEqStr(t, until(&raw, "\n").asStr(), "early\n")
+    raw.write(String("later\n"))
+    expectEqStr(t, until(&raw, "\n").asStr(), "later\n")
+
+    local wire := open(ctx, t, "/echo/red", "Sec-WebSocket-Protocol: other, chat\r\n")
+    local ws := WebSocket(&wire, Role.Client, settings(), Option.None)
+    ws.sendText(&String("hi"))
+    expectEqStr(t, next(&ws).asStr(), "text red: hi")
+    ws.sendBinary(&String(100000, b'x'))
+    expectEqStr(t, next(&ws).asStr(), "binary 100000")
+    ws.ping(&String("p"))
+    expectEqStr(t, next(&ws).asStr(), "pong")
+    ws.sendText(&String("bye"))                       // the handler returns: a normal close
+    expectEqStr(t, next(&ws).asStr(), "close 1000")
+
+    local failing := open(ctx, t, "/echo/red", "")
+    local broken := WebSocket(&failing, Role.Client, settings(), Option.None)
+    broken.sendText(&String("panic"))
+    expectEqStr(t, next(&broken).asStr(), "close 1011")
+
+    // a client that answers pings stays, one that does not is given up
+    local beating := open(ctx, t, "/beat", "")
+    local alive := WebSocket(&beating, Role.Client, settings(), Option.None)
+    for i in 0..3 {
+        expectEqStr(t, next(&alive).asStr(), "ping")
+    }
+    local quiet := open(ctx, t, "/beat", "")
+    local start := nowMs()
+    local all := String()
+    quiet.tcp.readAll(&all)
+    expectTrue(t, nowMs() - start >= 350 && nowMs() - start < 3000)
+
+    // `stop` tells every open socket, whether its handler waits for the client or not, and ends a taken connection
+    local reading := open(ctx, t, "/echo/blue", "")
+    local waiting := WebSocket(&reading, Role.Client, settings(), Option.None)
+    waiting.sendText(&String("here"))
+    expectEqStr(t, next(&waiting).asStr(), "text blue: here")
+    local pushed := open(ctx, t, "/push", "")
+    local pushing := WebSocket(&pushed, Role.Client, settings(), Option.None)
+    expectEqStr(t, next(&pushing).asStr(), "text tick")
+    local before := served
+    start = nowMs()
+    current.stop()
+    expectEqStr(t, next(&waiting).asStr(), "close 1001")
+    local last := next(&pushing)
+    while last.equals("text tick") { last = next(&pushing) }
+    expectEqStr(t, last.asStr(), "close 1001")
+    local nothing := String()
+    raw.readAll(&nothing)
+    reading.tcp.close()
+    pushed.tcp.close()
+    raw.close()
+    expectTrue(t, nowMs() - start < 3000)
+    ctx.sleepFor(100)
+    expectTrue(t, served >= before + 3)
+}
+
+fn drive(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t, run) = (&ctx, checks, body)
+    ctx.spawn(move || { run(rt, t) })
+    ctx.run()
+}
+
+fn upgrades(t: *T) {
+    checks = t
+    body = protocols
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    server.signals = false
+    current = server
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(drive, nil)
+    }
+    local start := nowMs()
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+    expectTrue(t, nowMs() - start < 9000)         // nothing waited for the grace time of 10 s
+}
+
+fn refused(t: *T) {
+    local routes := app()
+    local plain := overWire(&routes, "GET /echo/a HTTP/1.1\r\nHost: a\r\n\r\n")
+    expectTrue(t, plain.startsWith("HTTP/1.1 400 "))
+    local foreign := overWire(&routes,
+        "GET /echo/a HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://evil.test\r\n\r\n")
+    expectTrue(t, foreign.startsWith("HTTP/1.1 403 "))
+    local old := overWire(&routes,
+        "GET /echo/a HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 8\r\n\r\n")
+    expectTrue(t, old.startsWith("HTTP/1.1 426 ") && old.contains("Sec-WebSocket-Version: 13\r\n"))
+    local unasked := overWire(&routes, "GET /lines HTTP/1.1\r\nHost: a\r\n\r\n")
+    expectTrue(t, unasked.startsWith("HTTP/1.1 426 ") && unasked.contains("Upgrade: lines\r\n"))
+    expectFalse(t, unasked.contains("101"))
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "upgrades and WebSocket over sockets", upgrades)
+    test(&s, "a request that is not taken", refused)
+    return suiteRun(&s)
+}
