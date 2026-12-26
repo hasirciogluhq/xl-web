@@ -18,6 +18,7 @@ published advisories of other web servers and frameworks; the reference says whi
 | Lengths that give a secret away (BREACH) | Off unless `Compress` is used; `Cache-Control: no-transform` leaves a response as it is. Keeping secrets out of compressed responses is the program's job | `compression`: what must not be coded is left alone |
 | A big HTTP/2 header list | `maxHead` for its size, `maxHeaders` for its fields (431) | `http2`: reset and header floods |
 | A WebSocket peer that is gone | Ping after `heartbeatMs`, closed after as long again | `websocket`: upgrades and WebSocket over sockets |
+| A WebSocket message sent byte by byte, within the heartbeat | `messageTimeoutMs` for one message, then close 1008 | `websocket`: a message that is sent too slowly |
 
 ## Uploads
 
@@ -56,4 +57,3 @@ published advisories of other web servers and frameworks; the reference says whi
 - WebSocket compression is off unless a route turns it on. It costs about 400 KiB for a connection that has sent a
   compressed message, and its limits are those of xl-ws.
 - There is no limit on connections or requests from one address besides `RateLimit`, which behind a proxy sees the proxy.
-- A WebSocket client that sends a message very slowly, byte by byte within the heartbeat, is not cut off.

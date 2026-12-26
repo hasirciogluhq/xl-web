@@ -18,6 +18,7 @@ global current: *Server
 global served: i64 = 0
 global flooded: i64 = 0             // 4 MiB messages that went out
 global failed: i64 = 0              // and those that did not
+global gaveUp: i64 = 0              // when the handler of a slow sender ended
 global body: fn(*FiberContext, *T)
 
 class Wire { tcp: TcpStream
@@ -113,7 +114,15 @@ fn app() -> Router {
         while ws.sendText("tick").isOk() { ws.tunnel.ctx.sleepFor(50) }
         served++
     }))
-    routes.get("/big", |req: *Request| String(2097152, b'x'))
+    routes.get("/paced", |req: *Request| {
+        local options := WebSocketOptions()
+        options.messageTimeoutMs = 400
+        return webSocket(req, &options, |ws: *WebSocketConnection| {
+            echo(ws, "paced")
+            gaveUp = nowMs()
+        })
+    })
+    routes.get("/big",|req: *Request| String(2097152, b'x'))
     routes.get("/flood", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
         if ws.sendBinary(&String(4194304, b'f')).isOk() {
             flooded++
@@ -203,6 +212,35 @@ fn drive(p: *void) {
     ctx.spawn(move || { run(rt, t) })
     ctx.run()
 }
+
+/// A message has a time of its own, however steadily its bytes come.
+fn pacing(ctx: *FiberContext, t: *T) {
+    // each message has the whole time, and pieces within it are fine; masked by zero, so the bytes are the text
+    local wire := open(ctx, t, "/paced", "")
+    local ws := WebSocket(&wire, Role.Client, settings(), Option.None)
+    for i in 0..3 {
+        wire.tcp.write("\x81\x82\x00\x00\x00\x00h")
+        ctx.sleepFor(250)
+        wire.tcp.write("i")
+        expectEqStr(t, next(&ws).asStr(), "text paced: hi")
+    }
+    // a frame of 1000 bytes, one byte at a time
+    local start := nowMs()
+    gaveUp = 0
+    wire.tcp.write("\x81\xfe\x03\xe8\x00\x00\x00\x00")
+    for i in 0..30 {
+        if wire.tcp.write("x").isErr() { break }
+        ctx.sleepFor(50)
+        if gaveUp != 0 { break }
+    }
+    expectEqStr(t, next(&ws).asStr(), "close 1008")
+    wire.tcp.close()
+    ctx.sleepFor(100)
+    expectTrue(t, gaveUp - start >= 350 && gaveUp - start < 1500)
+    current.stop()
+}
+
+fn paced(t: *T) { against(t, pacing) }
 
 fn upgrades(t: *T) { against(t, protocols) }
 
@@ -388,5 +426,6 @@ fn refused(t: *T) {
     test(&s, "upgrades and WebSocket over sockets", upgrades)
     test(&s, "a request that is not taken", refused)
     test(&s, "WebSocket over HTTP/2", tunnels)
+    test(&s, "a message that is sent too slowly", paced)
     return suiteRun(&s)
 }

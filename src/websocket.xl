@@ -15,11 +15,15 @@ from "std/collections/result" import Result
 from "std/io/io" import eprintln
 from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
 from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
+from "github.com/hasirciogluhq/xl-fiber/runtime" import nowMs
 from "github.com/hasirciogluhq/xl-ws" import WebSocket, Role, Settings, settings, Message, WsError, Hello, helloOf, acceptHello,
-    sameOrigin, ServerOptions, Compression, Deflate, Welcome, Carrier, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_INTERNAL_ERROR
+    sameOrigin, ServerOptions, Compression, Deflate, Welcome, Carrier, ByteStream, CLOSE_NORMAL, CLOSE_GOING_AWAY,
+    CLOSE_INTERNAL_ERROR
 from "request" import Request
 from "response" import Response, switchProtocols, respond, problem
 from "tunnel" import Tunnel
+
+define CLOSE_POLICY = 1008           // RFC 6455 section 7.4.1: the peer broke a rule of this end
 
 export class WebSocketOptions {
     /// The subprotocols the route speaks, the preferred one first.
@@ -30,6 +34,8 @@ export class WebSocketOptions {
     limits: Settings
     /// After this long without a byte from the client it is pinged, and after as long again it is given up. 0: never.
     heartbeatMs: i64
+    /// The time the client has for one message, from its first frame to its last; over it the close is 1008. 0: no limit.
+    messageTimeoutMs: i64
     /// Which `Origin` may connect. The default takes a request without one, or one of the same host and port.
     allowOrigin: fn(*Hello) -> bool
 
@@ -38,23 +44,70 @@ export class WebSocketOptions {
         self.compression = Option.None
         self.limits = settings()
         self.heartbeatMs = 30000
+        self.messageTimeoutMs = 60000
         self.allowOrigin = sameOrigin
     }
 }
 
+/// The stream under a socket, with the clock of the message that is arriving: a heartbeat only sees a silent client, not one
+/// that sends a byte now and then.
+class Paced {
+    tunnel: *Tunnel
+    socket: *WebSocket
+    heartbeatMs: i64
+    limitMs: i64                // for one message; 0: no limit
+    since: i64                  // when the message under way was first seen, 0 with none
+
+    fn init(self, tunnel: *Tunnel, heartbeatMs: i64, limitMs: i64) {
+        self.tunnel = tunnel
+        self.socket = nil
+        self.heartbeatMs = heartbeatMs
+        self.limitMs = limitMs
+        self.since = 0
+    }
+
+    /// Whether the message under way had its time.
+    fn overdue(self) -> bool { return self.since != 0 && nowMs() - self.since >= self.limitMs }
+}
+
+impl ByteStream for Paced {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        // `active` is the socket's own note that a data message has begun and not ended
+        if self.limitMs <= 0 || !self.socket.active {
+            self.since = 0
+            return self.tunnel.stream.read(into, max)
+        }
+        if self.since == 0 { self.since = nowMs() }
+        local left := self.since + self.limitMs - nowMs()
+        if left <= 0 { return Result.Err(ERR_TIMED_OUT) }
+        local control := self.tunnel.control
+        control.readTimeout(self.heartbeatMs > 0 && self.heartbeatMs < left ? self.heartbeatMs : left)
+        local got := self.tunnel.stream.read(into, max)
+        control.readTimeout(self.heartbeatMs)
+        return got
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> { return self.tunnel.stream.write(data) }
+}
+
 /// An open WebSocket, used by the fiber of its connection only. When the server stops, the client is told (1001) and `receive`
-/// and the sends fail with `WsError.Closed`.
+/// and the sends fail with `WsError.Closed`. It holds pointers to itself, so it is not moved.
 export class WebSocketConnection {
     tunnel: *Tunnel
+    paced: Paced
     socket: WebSocket
     /// The chosen subprotocol, "" for none.
     protocol: String
     heartbeatMs: i64
     gone: bool                  // the goodbye of a stopping server was said
 
-    fn init(self, tunnel: *Tunnel, limits: Settings, deflate: Option<Deflate>, protocol: String, heartbeatMs: i64) {
+    fn init(self, tunnel: *Tunnel, limits: Settings, deflate: Option<Deflate>, protocol: String, heartbeatMs: i64,
+        messageTimeoutMs: i64) {
         self.tunnel = tunnel
-        self.socket = WebSocket(tunnel.stream, Role.Server, limits, deflate)
+        self.paced = Paced(tunnel, heartbeatMs, messageTimeoutMs)
+        local stream: ByteStream = &self.paced
+        self.socket = WebSocket(stream, Role.Server, limits, deflate)
+        self.paced.socket = &self.socket
         self.protocol = protocol
         self.heartbeatMs = heartbeatMs
         self.gone = false
@@ -68,9 +121,16 @@ export class WebSocketConnection {
         local seen: u64 = 0
         while true {
             local got := self.socket.receive()
-            if got.isOk() { return got }
+            if got.isOk() {
+                if !self.socket.active { self.paced.since = 0 }
+                return got
+            }
             local error := got.unwrapErr()
             if self.leaving() { return Result.Err(WsError.Closed) }
+            if self.paced.overdue() {
+                local ignored := self.socket.close(CLOSE_POLICY, &String())
+                return Result.Err(WsError.Io(ERR_TIMED_OUT))
+            }
             switch error {
                 case WsError.Io(code) {
                     if code == ERR_TIMED_OUT && !(pinged && self.socket.framesReceived() == seen) {
@@ -142,6 +202,7 @@ class Opening<F> {
     deflate: Option<Deflate>
     protocol: String
     heartbeatMs: i64
+    messageTimeoutMs: i64
     run: F
 
     fn init(self, options: *WebSocketOptions, welcome: *Welcome, run: F) {
@@ -149,15 +210,18 @@ class Opening<F> {
         self.deflate = welcome.agreed.deflate
         self.protocol = welcome.agreed.protocol.clone()
         self.heartbeatMs = options.heartbeatMs
+        self.messageTimeoutMs = options.messageTimeoutMs
         __builtin_write(&self.run, run)
     }
 
     fn ()(self, tunnel: *Tunnel) {
-        local ws := WebSocketConnection(tunnel, self.limits, self.deflate, self.protocol.clone(), self.heartbeatMs)
+        local ws := new WebSocketConnection(tunnel, self.limits, self.deflate, self.protocol.clone(), self.heartbeatMs,
+            self.messageTimeoutMs)
+        defer delete ws
         local code: u16 = CLOSE_NORMAL
         try {
             local run := self.run
-            run(&ws)
+            run(ws)
         } catch message {
             eprintln("xl-web: panic in a WebSocket handler: {}", message)
             code = CLOSE_INTERNAL_ERROR

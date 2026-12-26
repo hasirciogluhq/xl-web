@@ -92,8 +92,9 @@ app.get("/echo", |req: *Request| webSocket(req, |ws: *WebSocketConnection| {
 ```
 
 `WebSocketOptions` sets the subprotocols, compression, message limits, the allowed `Origin` (by default that of the `Host`) and
-`heartbeatMs` (30 s): a silent client is pinged and then given up. When the server stops, each client gets a close with code
-1001. The connection closes when `run` returns.
+`heartbeatMs` (30 s): a silent client is pinged and then given up. `messageTimeoutMs` (60 s) is what a client has to send one
+message; over it the close is 1008. When the server stops, each client gets a close with code 1001. The connection closes when
+`run` returns.
 
 The same routes serve HTTP/1.1 and HTTP/2 (RFC 8441). An HTTP/2 client sends a `CONNECT`, which the server routes as the `GET`
 it stands for, so layers and handlers see one method.
