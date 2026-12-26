@@ -1,0 +1,31 @@
+// What a client may use of the server. xl-http keeps no clock, so every time limit is kept by the server.
+
+export struct ServerLimits {
+    maxConnections: usize       // at once, over all threads; more clients wait in the queue of the socket
+    maxHead: usize              // bytes of the request line and the header fields
+    maxHeaders: usize           // header fields of a request
+    maxBody: u64                // bytes of a request body, but for the routes of `Router.streamed`
+    headerTimeoutMs: i64        // for the whole head of a request, from its first byte
+    bodyTimeoutMs: i64          // of waiting for the client, for the whole body of a request
+    readTimeoutMs: i64          // for one wait for more of a request
+    writeTimeoutMs: i64         // for the client to take up to 64 KiB of a response
+    idleTimeoutMs: i64          // for the next request of a connection
+    handshakeTimeoutMs: i64     // for the TLS handshake
+    maxStreams: u32             // requests of one HTTP/2 connection at once
+}
+
+export fn defaultLimits() -> ServerLimits {
+    return ServerLimits {
+        maxConnections: 10000,
+        maxHead: 65536,
+        maxHeaders: 100,
+        maxBody: 1048576,
+        headerTimeoutMs: 10000,
+        bodyTimeoutMs: 60000,
+        readTimeoutMs: 30000,
+        writeTimeoutMs: 30000,
+        idleTimeoutMs: 60000,
+        handshakeTimeoutMs: 10000,
+        maxStreams: 100,
+    }
+}

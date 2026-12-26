@@ -1,8 +1,8 @@
 # xl-web
 
 A web framework for [xlang](https://github.com/hasirciogluhq/xlang): router, middleware, typed JSON and a server that uses every
-CPU. It runs on the fibers of [xl-fiber](https://github.com/hasirciogluhq/xl-fiber), so a handler that waits is written like one
-that blocks.
+CPU, with TLS. It runs on the fibers of [xl-fiber](https://github.com/hasirciogluhq/xl-fiber), so a handler that waits is written
+like one that blocks, and speaks HTTP with [xl-http](https://github.com/hasirciogluhq/xl-http).
 
 ```xl
 from "std" import format
@@ -24,7 +24,7 @@ from "github.com/hasirciogluhq/xl-web" import Router, Request, serve
 xl pkg install github.com/hasirciogluhq/xl-web
 ```
 
-It needs xlc v1.0.0-rc.19 and xl-std v1.13.0, or newer.
+It needs xlc v1.0.0-rc.22 and xl-std v1.13.0, or newer.
 
 ## Routes
 
@@ -47,8 +47,34 @@ app.post("/users", |req: *Request| -> Result<Response, Problem> {
 })
 ```
 
-`Request` has `method`, `path`, `param`, `int`, `query`, `queryInt`, `header`, `cookie`, `form`, `bearer`, `basic`, `body`, `json<T>`,
-`remote`, `fiber`, and `set` / `get<T>` for what middleware leaves for the handler.
+`Request` has `method`, `path`, `param`, `int`, `query`, `queryInt`, `header`, `cookie`, `form`, `parts`, `bearer`, `basic`,
+`body`, `json<T>`, `remote`, `fiber`, and `set` / `get<T>` for what middleware leaves for the handler. `path` is percent-decoded
+once; an encoded slash stays `%2F` and never separates segments, while `param` decodes it. `remote` is the address of the other end
+of the connection; `X-Forwarded-For` is not used.
+
+## Bodies
+
+A route has the whole request body in `req.body()` before its first layer runs, up to `server.limits.maxBody`. A route added with
+`app.streamed(method, path, maxBytes, handler)` reads it itself, with `req.read(&piece, 65536)` or, for uploads,
+`req.multipart()`:
+
+```xl
+app.streamed("POST", "/upload", 1073741824, |req: *Request| -> Result<String, Problem> {
+    local form := req.multipart()?
+    local piece := String()
+    while form.next()? {
+        while form.read(&piece, 65536)? > 0 { piece.clear() }       // store it instead
+    }
+    return Result.Ok(String("done"))
+})
+```
+
+A response body is streamed with `stream` or `events`.
+
+## Protocol upgrades
+
+`switchProtocols(name, run)` answers 101 and hands the connection to `run(t: *Tunnel)`, or answers 426 to a request that did not
+ask for an upgrade. `t.stream` reads and writes the raw bytes.
 
 ## JSON
 
@@ -111,8 +137,25 @@ server.port = 8080
 return server.run()
 ```
 
-It has one thread for each CPU (`threads`) and one fiber for each connection. `timeoutMs` bounds each wait on a client,
-`maxConnections` the connections of a thread, `maxBody` the bytes of a request body as it is sent (1 MiB at first). `onListen` is called when connections are accepted.
+It has one thread for each CPU (`threads`) and one fiber for each connection, with keep-alive and pipelining.
+`server.useTls("cert.pem", "key.pem")` serves HTTPS (TLS 1.2 and 1.3, ALPN `http/1.1`). `onListen` is called when connections are
+accepted.
+
+`server.limits` bounds what a client may use:
+
+| Field | Default | Over it |
+|---|---|---|
+| `maxConnections` (all threads together) | 10000 | waits in the queue of the socket |
+| `maxHead`, `maxHeaders` | 65536 bytes, 100 | 431 |
+| `maxBody` | 1 MiB | 413 |
+| `headerTimeoutMs`, for a whole head | 10 s | closed |
+| `bodyTimeoutMs`, of waiting for a whole body | 60 s | 408 |
+| `readTimeoutMs`, for one wait | 30 s | as above |
+| `writeTimeoutMs`, for 64 KiB to be taken | 30 s | closed |
+| `idleTimeoutMs`, between requests | 60 s | closed |
+| `handshakeTimeoutMs`, for TLS | 10 s | closed |
+
+A panic in a handler is a 500, its message goes to standard error and the server goes on.
 
 `stop()`, from any thread or handler, also before `run` listens and more than once, ends idle connections at once and gives requests
 under way `graceMs`; then `run` returns. Ctrl+C and `SIGTERM` do the same, and a second one ends the program at once
@@ -132,13 +175,11 @@ call.json("{\"name\":\"ada\"}")
 expectEq(t, call.send(&app).status, 201)
 ```
 
+`overWire(&app, raw)` gives what the server would send for raw HTTP/1.1 bytes.
+
 ## Limits
 
-- A request body is held in memory as a whole.
-- There is no HTTPS yet: put a proxy in front.
-- WebSocket and databases are packages of their own.
-- `%2F` in a path is a `/` before routes are matched.
-- Without `recover` a panic in a handler ends the program.
+- Databases are packages of their own.
 - A handler or layer object must not own a `String`, `Vec` or the like, because it is copied for each request. Keep a pointer to it,
   as the closures of `examples/todos.xl` do. Adding one panics at the start of the program.
 - macOS is type-checked, not yet tested.
@@ -153,9 +194,17 @@ expectEq(t, call.send(&app).status, 201)
 | `response.xl` | `Response`, `Problem`, `Cookie`, `BodyWriter` and the functions that make them |
 | `json.xl` | `Json`, `@jsonable`, `encode`, `decode` |
 | `middleware.xl` | The layers above |
+| `compression.xl` | `compress`, `Decompress` |
 | `files.xl` | `Files` |
+| `multipart.xl` | `Multipart`, `Part` |
+| `tunnel.xl` | `Tunnel` |
+| `exchange.xl` | What a request and its response travel over |
+| `target.xl` | The path and the query of a request target |
 | `server.xl` | `Server`, `serve` |
-| `testing.xl` | `Call`, `get` |
+| `server/limits.xl` | `ServerLimits` |
+| `server/link.xl` | A socket with deadlines |
+| `server/h1.xl` | One HTTP/1.1 connection |
+| `testing.xl` | `Call`, `get`, `overWire` |
 
 ## License
 

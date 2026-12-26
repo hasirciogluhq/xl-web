@@ -1,0 +1,108 @@
+// The request target: its path and query, and percent-encoding (RFC 3986). Everything is decoded once.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+
+/// The part of `target` before the query. Of an absolute form ("http://host/path") only the path.
+export fn rawPath(target: str) -> str {
+    local end: usize = 0
+    while end < target.len && target[end] != b'?' && target[end] != b'#' { end++ }
+    if end == 0 || target[0] == b'/' { return target[0..end] }
+    local i: usize = 0
+    while i + 2 < end && !(target[i] == b':' && target[i + 1] == b'/' && target[i + 2] == b'/') { i++ }
+    if i + 2 >= end { return target[0..end] }               // "*" of OPTIONS, "host:port" of CONNECT
+    local at := i + 3
+    while at < end && target[at] != b'/' { at++ }
+    return at == end ? "/" : target[at..end]
+}
+
+/// The query of `target`, without the `?`; "" when there is none.
+export fn rawQuery(target: str) -> str {
+    for i in 0..target.len {
+        if target[i] == b'?' {
+            local end := i + 1
+            while end < target.len && target[end] != b'#' { end++ }
+            return target[i + 1..end]
+        }
+    }
+    return ""
+}
+
+export fn isEncoded(text: str) -> bool {
+    for i in 0..text.len {
+        if text[i] == b'%' { return true }
+    }
+    return false
+}
+
+fn hexValue(c: u8) -> i32 {
+    if c >= b'0' && c <= b'9' { return (c - b'0') as i32 }
+    if c >= b'a' && c <= b'f' { return (c - b'a') as i32 + 10 }
+    if c >= b'A' && c <= b'F' { return (c - b'A') as i32 + 10 }
+    return -1
+}
+
+/// `text` with `%XX` decoded; a `%` that is not followed by two hex digits stays. `form` also turns `+` into a space, as in a
+/// query or an HTML form. `keepSlash` leaves `%2F` as it is, so that an encoded slash never looks like a separator of segments.
+export fn decode(text: str, form: bool, keepSlash: bool) -> String {
+    local out := String()
+    out.reserve(text.len)
+    local i: usize = 0
+    while i < text.len {
+        local c := text[i]
+        if c == b'%' && i + 2 < text.len {
+            local hi := hexValue(text[i + 1])
+            local lo := hexValue(text[i + 2])
+            if hi >= 0 && lo >= 0 {
+                local value := (hi * 16 + lo) as u8
+                if keepSlash && value == b'/' {
+                    out.append(text[i..i + 3])
+                } else {
+                    out.push(value)
+                }
+                i += 3
+                continue
+            }
+        }
+        out.push(form && c == b'+' ? b' ' : c)
+        i++
+    }
+    return out
+}
+
+/// The value of the first pair called `name` in "a=1&b=2", decoded. Names compare with case. A name without `=` has "".
+export fn lookup(pairs: str, name: str) -> Option<String> {
+    local start: usize = 0
+    while start < pairs.len {
+        local end := start
+        while end < pairs.len && pairs[end] != b'&' { end++ }
+        local equals := start
+        while equals < end && pairs[equals] != b'=' { equals++ }
+        local key := decode(pairs[start..equals], true, false)
+        if end > start && key.asStr() == name {
+            return Option.Some(equals < end ? decode(pairs[equals + 1..end], true, false) : String())
+        }
+        start = end + 1
+    }
+    return Option.None
+}
+
+@test fn thePathAndTheQueryOfATarget() {
+    assert!(rawPath("/a/b?x=1") == "/a/b" && rawQuery("/a/b?x=1") == "x=1")
+    assert!(rawPath("/") == "/" && rawQuery("/") == "")
+    assert!(rawPath("http://h:1/p?q") == "/p" && rawPath("http://h") == "/")
+    assert!(rawPath("*") == "*" && rawPath("h:443") == "h:443")
+}
+
+@test fn encodingIsUndoneOnce() {
+    assert!(decode("%2561", false, false).equals("%61"))
+    assert!(decode("a%2Fb%2fc+d", false, true).equals("a%2Fb%2fc+d"))
+    assert!(decode("a%2Fb+d", true, false).equals("a/b d"))
+    assert!(decode("%zz%4", false, false).equals("%zz%4"))
+}
+
+@test fn aPairIsFoundByItsDecodedName() {
+    assert!(lookup("a=1&b%20c=x+y%26z", "b c").unwrap().equals("x y&z"))
+    assert!(lookup("a=1&flag", "flag").unwrap().equals(""))
+    assert!(lookup("a=1", "A").isNone() && lookup("", "a").isNone())
+}

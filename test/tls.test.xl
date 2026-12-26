@@ -1,0 +1,124 @@
+// HTTPS over loopback with a certificate made here: requests, ALPN, and clients that do not finish the handshake.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Vec, format, threadStart, threadJoin, Thread
+from "std/os/process" import id, Command
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TlsStream, connectTcp, connectTls
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server
+
+global port: u16
+global checks: *T
+global client: Thread
+global current: *Server
+
+/// A self-signed certificate for localhost in `dir`. `dir` is relative: the /tmp of Git Bash is another directory than that of
+/// a Windows program. MSYS_NO_PATHCONV keeps it from taking /CN for a path.
+fn makeCert(dir: *String) -> bool {
+    local c := Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("sh"))
+    c.arg(dir.clone())
+    if c.start().isSome() { return false }
+    return c.wait().success
+}
+
+/// The response to `request` on `c`, read until the server closes.
+fn talk(c: *TlsStream, request: str) -> String {
+    c.write(String(request))
+    local all := String()
+    c.readAll(&all)
+    return all
+}
+
+fn requests(ctx: *FiberContext, t: *T) {
+    // a client that never speaks holds up nobody, and is let go after the deadline
+    local start := nowMs()
+    local silent := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    local offered := Vec<String>()
+    offered.push(String("h3"))
+    offered.push(String("http/1.1"))
+    local c := connectTls(ctx, String("localhost"), port, offered).unwrap()
+    expectEqStr(t, c.protocol().asStr(), "http/1.1")
+    local answer := talk(&c, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    expectTrue(t, answer.startsWith("HTTP/1.1 200 OK"))
+    expectTrue(t, answer.endsWith("\r\n\r\nsecret 127.0.0.1"))
+    expectTrue(t, nowMs() - start < 250)
+    local nothing := String()
+    silent.readAll(&nothing)
+    expectTrue(t, nowMs() - start >= 250 && nowMs() - start < 3000)
+
+    // two requests on one connection, the second sent before the first is answered
+    local both := connectTls(ctx, String("localhost"), port).unwrap()
+    local two := talk(&both, "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    expectTrue(t, two.length() > answer.length() && two.endsWith("secret 127.0.0.1"))
+
+    // plain HTTP on the TLS port gets no page
+    local plain := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    plain.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+    local got := String()
+    plain.readAll(&got)
+    expectTrue(t, !got.contains("secret"))
+
+    // a connection kept open is hung up on by `stop`
+    local kept := connectTls(ctx, String("localhost"), port).unwrap()
+    kept.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+    ctx.sleepFor(50)
+    start = nowMs()
+    current.stop()
+    local all := String()
+    kept.readAll(&all)
+    expectTrue(t, all.contains("secret"))
+    expectTrue(t, nowMs() - start < 3000)
+}
+
+fn drive(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t) = (&ctx, checks)
+    ctx.spawn(move || { requests(rt, t) })
+    ctx.run()
+}
+
+fn https(t: *T) {
+    checks = t
+    local dir := format(".xlang/tls-web-{}", id())
+    expectTrue(t, makeCert(&dir))
+    local certificate := format("{}/cert.pem", &dir)
+    local key := format("{}/key.pem", &dir)
+    trustSetBundle(certificate.cstr())
+    local app := Router()
+    app.get("/", |req: *Request| format("secret {}", &req.remote()))
+    local server := new Server(&app)
+    defer delete server
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    server.signals = false
+    server.limits.handshakeTimeoutMs = 300
+    server.useTls(certificate.asStr(), key.asStr())
+    current = server
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(drive, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+}
+
+fn noCertificate(t: *T) {
+    local app := Router()
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.useTls("no-such-cert.pem", "no-such-key.pem")
+    expectEq(t, server.run() as i64, 1)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "HTTPS, ALPN and unfinished handshakes", https)
+    test(&s, "a certificate that cannot be loaded", noCertificate)
+    return suiteRun(&s)
+}

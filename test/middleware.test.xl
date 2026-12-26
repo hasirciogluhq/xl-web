@@ -1,6 +1,7 @@
 // The middleware and the file handler, without a socket.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, panic, gzip, gunzip, format, Context, HttpStream
+from "std" import String, panic, gzip, gunzip, format
+from "github.com/hasirciogluhq/xl-http" import Headers
 from "std/io" import fsWrite, fsRemove
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, Decompress, RateLimit, Timeout, Files, text, html, bytes
 from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders, compress
@@ -13,8 +14,8 @@ fn cors(t: *T) {
     local c := Call("GET", "/x")
     c.header("Origin", "https://b.example")
     local r := c.send(&app)
-    expectEqStr(t, r.headers.get("Access-Control-Allow-Origin").asStr(), "https://b.example")
-    expectEqStr(t, r.headers.get("Vary").asStr(), "Origin")
+    expectEqStr(t, r.header("Access-Control-Allow-Origin"), "https://b.example")
+    expectEqStr(t, r.header("Vary"), "Origin")
     local other := Call("GET", "/x")
     other.header("Origin", "https://c.example")
     expectFalse(t, other.send(&app).headers.has("Access-Control-Allow-Origin"))
@@ -24,14 +25,14 @@ fn cors(t: *T) {
     pre.header("Access-Control-Request-Headers", "x-key")
     r = pre.send(&app)
     expectEq(t, r.status as i64, 204)
-    expectEqStr(t, r.headers.get("Access-Control-Allow-Headers").asStr(), "x-key")
-    expectEqStr(t, r.headers.get("Access-Control-Max-Age").asStr(), "600")
+    expectEqStr(t, r.header("Access-Control-Allow-Headers"), "x-key")
+    expectEqStr(t, r.header("Access-Control-Max-Age"), "600")
     local open := Router()
     local any := Cors("*")
     any.credentials = true                              // not together with every origin
     open.use(any)
     r = c.send(&open)
-    expectEqStr(t, r.headers.get("Access-Control-Allow-Origin").asStr(), "*")
+    expectEqStr(t, r.header("Access-Control-Allow-Origin"), "*")
     expectFalse(t, r.headers.has("Access-Control-Allow-Credentials"))
 }
 
@@ -48,7 +49,7 @@ fn failing(t: *T) {
         local r := get(&app, "/bad")
         expectEq(t, r.status as i64, 500)
         expectFalse(t, r.body.contains("purpose"))
-        expectEqStr(t, r.headers.get("X-Content-Type-Options").asStr(), "nosniff")
+        expectEqStr(t, r.header("X-Content-Type-Options"), "nosniff")
         expectEqStr(t, get(&app, "/good").body.asStr(), "good")
     }
 }
@@ -60,7 +61,7 @@ fn ids(t: *T) {
     app.get("/", |req: *Request| req.get<String>("requestId").unwrap().clone())
     local r := get(&app, "/")
     expectEq(t, r.body.length() as i64, 21)
-    expectEqStr(t, r.headers.get("X-Request-Id").asStr(), r.body.asStr())
+    expectEqStr(t, r.header("X-Request-Id"), r.body.asStr())
     local c := Call("GET", "/")
     c.header("X-Request-Id", "abc-1")
     expectEqStr(t, c.send(&app).body.asStr(), "abc-1")
@@ -80,11 +81,11 @@ fn gzipped(t: *T) {
     c.header("Accept-Encoding", "br;q=1.0, gzip;q=0.8")
     local r := c.send(&app)
     expectTrue(t, r.body.length() < 200)
-    expectEqStr(t, r.headers.get("Content-Encoding").asStr(), "gzip")
+    expectEqStr(t, r.header("Content-Encoding"), "gzip")
     expectEq(t, gunzip(&r.body, 100000).unwrap().length() as i64, 6000)
-    c.target = String("/short")
+    c.head.target = String("/short")
     expectEqStr(t, c.send(&app).body.asStr(), "short")
-    c.target = String("/image")
+    c.head.target = String("/image")
     expectEq(t, c.send(&app).body.length() as i64, 5000)
     local no := Call("GET", "/long")
     no.header("Accept-Encoding", "gzip;q=0")
@@ -117,7 +118,7 @@ fn unpacked(t: *T) {
     other.body = String("x")
     r = other.send(&app)
     expectEq(t, r.status as i64, 415)
-    expectEqStr(t, r.headers.get("Accept-Encoding").asStr(), "gzip")
+    expectEqStr(t, r.header("Accept-Encoding"), "gzip")
 }
 
 fn limits(t: *T) {
@@ -149,10 +150,10 @@ fn credentials(t: *T) {
     expectEqStr(t, c.send(&app).body.asStr(), "none")
     c.header("Authorization", "Basic QWxhZGRpbjpvcGVuOnNlc2FtZQ==")
     expectEqStr(t, c.send(&app).body.asStr(), "Aladdin/open:sesame")
-    c.headers.clear()
+    c.head.headers = Headers()
     c.header("Authorization", "bearer t.0.k")
     expectEqStr(t, c.send(&app).body.asStr(), "t.0.k")
-    c.headers.clear()
+    c.head.headers = Headers()
     c.header("Authorization", "Basic !!")
     expectEqStr(t, c.send(&app).body.asStr(), "none")
 }
@@ -164,9 +165,9 @@ fn files(t: *T) {
     local r := get(&app, "/s/xl-web-test.css")
     expectEq(t, r.status as i64, 200)
     expectEqStr(t, r.body.asStr(), "a{}")
-    expectEqStr(t, r.headers.get("Content-Type").asStr(), "text/css; charset=utf-8")
+    expectEqStr(t, r.header("Content-Type"), "text/css; charset=utf-8")
     local again := Call("GET", "/s/xl-web-test.css")
-    again.header("If-None-Match", r.headers.get("ETag").asStr())
+    again.header("If-None-Match", r.header("ETag"))
     expectEq(t, again.send(&app).status as i64, 304)
     fsRemove("xl-web-test.css")
     for path in ["xl-web-test.css", "../xl-web/index.xl", "%2e%2e/x", ".git/config", "a/../index.xl", "a%5c..%5cx", "c:x", "/etc/passwd", "%2fetc/passwd", "x%00", "test", ""] {
@@ -187,9 +188,9 @@ fn partial(t: *T) {
     local whole := get(&app, "/s/xl-web-range.txt")
     expectEq(t, whole.status as i64, 200)
     expectEqStr(t, whole.body.asStr(), "abc")
-    expectEqStr(t, whole.headers.get("Accept-Ranges").asStr(), "bytes")
-    local tag := whole.headers.get("ETag")
-    local modified := whole.headers.get("Last-Modified")
+    expectEqStr(t, whole.header("Accept-Ranges"), "bytes")
+    local tag := String(whole.header("ETag"))
+    local modified := String(whole.header("Last-Modified"))
     local weak := format("W/{}", &tag)
     expectEq(t, asked(&app, "If-None-Match", tag.asStr()).status as i64, 304)
     expectEq(t, asked(&app, "If-None-Match", weak.asStr()).status as i64, 304)
@@ -201,12 +202,12 @@ fn partial(t: *T) {
     local tail := asked(&app, "Range", "bytes=1-")
     expectEq(t, tail.status as i64, 206)
     expectEqStr(t, tail.body.asStr(), "bc")
-    expectEqStr(t, tail.headers.get("Content-Range").asStr(), "bytes 1-2/3")
+    expectEqStr(t, tail.header("Content-Range"), "bytes 1-2/3")
     expectEqStr(t, asked(&app, "Range", "bytes=-2").body.asStr(), "bc")
     expectEqStr(t, asked(&app, "Range", "bytes=0-0").body.asStr(), "a")
     local gone := asked(&app, "Range", "bytes=5-")
     expectEq(t, gone.status as i64, 416)
-    expectEqStr(t, gone.headers.get("Content-Range").asStr(), "bytes */3")
+    expectEqStr(t, gone.header("Content-Range"), "bytes */3")
     expectEq(t, asked(&app, "Range", "bytes=0-0,2-2").status as i64, 200)
     expectEq(t, asked(&app, "Range", "bytes=2-1").status as i64, 200)
     expectEq(t, asked(&app, "Range", "bytes=x").status as i64, 200)
@@ -221,28 +222,11 @@ fn partial(t: *T) {
     expectTrue(t, fsRemove("xl-web-range.txt"))
 }
 
-/// A client without a socket: a connection whose address is `addr`, and no bytes.
-class Peer {
-    addr: String
-
-    fn init(self, addr: str) { self.addr = String(addr) }
-}
-
-impl HttpStream for Peer {
-    fn read(self, into: *String) -> isize { return 0 }
-
-    fn write(self, data: *String) -> bool { return true }
-
-    fn remote(self) -> String { return self.addr.clone() }
-}
-
+/// The status of `GET /x` from a client at `addr`.
 fn answerFrom(app: *Router, addr: str) -> i32 {
-    local peer := Peer(addr)
-    local c := Context(&peer)
-    c.method = "GET"
-    c.path = "/x"
-    local req := Request(&c, nil)
-    return app.handle(&req).status
+    local c := Call("GET", "/x")
+    c.remote = addr
+    return c.send(app).status
 }
 
 fn clientBound(t: *T) {

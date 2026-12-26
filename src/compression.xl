@@ -1,0 +1,72 @@
+// Compressed bodies, both ways. The only module that knows where gzip comes from.
+from "std/str/string" import String, split
+from "std/str/fmtspec" import format
+from "std/compress" import gzip, gunzip, CompressError
+from "request" import Request
+from "response" import Response, problem, respond
+from "router" import Next
+
+/// Sends text bodies of 1 KiB and more as gzip to clients that take it. A page that mixes a secret with text a stranger chooses
+/// should not be compressed: the size tells about the secret (BREACH).
+export fn compress(req: *Request, next: *Next) -> Response {
+    local r := next.run(req)
+    if r.body.length() < 1024 || r.status == 206 || r.headers.has("Content-Encoding") { return r }
+    local media := String(r.header("Content-Type"))
+    if !media.startsWith("text/") && !media.contains("json") && !media.contains("xml") && !media.contains("javascript") { return r }
+    r.headers.add("Vary", "Accept-Encoding")
+    if !accepts(req.header("Accept-Encoding"), "gzip") { return r }
+    r.body = gzip(&r.body, 6)
+    r.headers.set("Content-Encoding", "gzip")
+    // the bytes differ from those the tag was made of (RFC 9110 section 8.8.1)
+    local tag := String(r.header("ETag"))
+    if tag.startsWith("\"") {
+        local weak := format("W/{}", &tag)
+        r.headers.set("ETag", &weak)
+    }
+    return r
+}
+
+/// Whether an Accept-Encoding list has `coding`, not refused with `q=0`.
+fn accepts(list: str, coding: str) -> bool {
+    for item in String(list).toLowerAscii().split(",") {
+        local parts := item.split(";")
+        if !parts.get(0).trim().equals(coding) { continue }
+        if parts.length() == 1 { return true }
+        local q := parts.get(1).trim()
+        return !(q.equals("q=0") || q.equals("q=0.0") || q.equals("q=0.00") || q.equals("q=0.000"))
+    }
+    return false
+}
+
+/// Unpacks a body sent with `Content-Encoding: gzip`, so that what is inside sees the plain one: `app.use(Decompress(8388608))`.
+/// 413 when it unpacks to more than `max` bytes, 400 when it is damaged, and 415 for another coding. It works on the whole body,
+/// so a `streamed` route gets the bytes as they were sent.
+export class Decompress {
+    max: usize
+
+    fn init(self, max: usize) { self.max = max }
+
+    fn ()(self, req: *Request, next: *Next) -> Response {
+        local coding := String(req.header("Content-Encoding")).toLowerAscii().trim()
+        if coding.length() == 0 || coding.equals("identity") || req.body().len == 0 { return next.run(req) }
+        if req.get<bool>(UNPACKED).isSome() { return next.run(req) }          // a layer outside did it
+        if !coding.equals("gzip") && !coding.equals("x-gzip") {
+            local r := respond(problem(415, "a body may be sent plain or as gzip"))
+            r.headers.set("Accept-Encoding", "gzip")                            // RFC 9110 section 15.5.16
+            return r
+        }
+        local packed := String(req.body())
+        local got := gunzip(&packed, self.max)
+        if got.isErr() {
+            if got.unwrapErr() == CompressError.Limit {
+                return respond(problem(413, format("the unpacked body may have {} bytes", self.max as u64)))
+            }
+            return respond(problem(400, "the body is not valid gzip"))
+        }
+        req.set(UNPACKED, true)
+        req.replaceBody(got.unwrap())
+        return next.run(req)
+    }
+}
+
+define UNPACKED = "xl-web.unpacked"        // the note that says `Decompress` ran

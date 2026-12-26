@@ -4,50 +4,43 @@
 //     c.json("{\"name\":\"Ada\"}")
 //     local r := c.send(&app)
 //     expectEq(t, r.status, 201)
-from "std" import String, Context
-from "std/str/str" import view
-from "std/http/request" import decodePercent
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "exchange" import Exchange
 from "request" import Request
 from "response" import Response
 from "router" import Router
+from "server/limits" import defaultLimits
+from "server/link" import Link, Socket
+from "server/h1" import serveHttp1
 
 export class Call {
-    method: String
-    target: String
-    headers: String
+    head: http.Request
+    remote: str             // what `req.remote()` answers
     body: String
 
     fn init(self, method: str, target: str) {
-        self.method = String(method)
-        self.target = String(target)
-        self.headers = String()
+        self.head = http.Request(methodOf(method), target)
+        self.remote = ""
         self.body = String()
     }
 
-    fn header(self, name: str, value: str) {
-        self.headers.append(name)
-        self.headers.append(": ")
-        self.headers.append(value)
-        self.headers.append("\r\n")
-    }
+    fn header(self, name: str, value: str) { self.head.headers.add(name, value) }
 
     fn json(self, body: str) {
         self.header("Content-Type", "application/json")
         self.body = String(body)
     }
 
+    /// The answer of `app`, through its routes and middleware. Nothing is sent.
     fn send(self, app: *Router) -> Response {
-        local target := self.target.clone()
-        local c := Context()
-        local at := target.find("?")
-        local end := at < 0 ? target.length() : at as usize
-        if at >= 0 { c.rawQuery = view(target.asStr(), end + 1, target.length() - end - 1) }
-        c.path = view(target.asStr(), 0, decodePercent(target.ptr, end))
-        c.method = self.method.asStr()
-        c.isHead = self.method.equals("HEAD")
-        c.headerBlock = self.headers.asStr()
-        c.body = self.body.asStr()
-        local req := Request(&c, nil)
+        local none := Unsent()
+        local io: Exchange = &none
+        local req := Request(&self.head, io, nil)
+        req.peer = self.remote
+        req.replaceBody(self.body.clone())
         return app.handle(&req)
     }
 }
@@ -56,4 +49,65 @@ export class Call {
 export fn get(app: *Router, target: str) -> Response {
     local c := Call("GET", target)
     return c.send(app)
+}
+
+/// What the server sends for the raw bytes `input` of one HTTP/1.1 connection, without sockets and without clocks.
+export fn overWire(app: *Router, input: str) -> String {
+    local tape := Tape()
+    tape.input = String(input)
+    tape.output = String()
+    tape.at = 0
+    local socket: Socket = &tape
+    local limits := defaultLimits()
+    local link := Link(socket, nil, &limits, nil)
+    serveHttp1(app, &link, nil, "192.0.2.7")
+    return tape.output.clone()
+}
+
+/// A client that sent everything already and keeps what it is told.
+class Tape {
+    input: String
+    output: String
+    at: usize
+}
+
+impl Socket for Tape {
+    fn receive(self, out: *String, max: usize) -> Result<usize, i32> {
+        local left := self.input.length() - self.at
+        local n := left < max ? left : max
+        out.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+    fn transmit(self, data: *String) -> Result<usize, i32> {
+        self.output.append(data)
+        return Result.Ok(data.length())
+    }
+    fn shut(self) { }
+}
+
+fn methodOf(name: str) -> http.Method {
+    switch name {
+        case "GET" { return http.Method.Get }
+        case "HEAD" { return http.Method.Head }
+        case "POST" { return http.Method.Post }
+        case "PUT" { return http.Method.Put }
+        case "DELETE" { return http.Method.Delete }
+        case "OPTIONS" { return http.Method.Options }
+        case "PATCH" { return http.Method.Patch }
+        default { return http.Method.Other(String(name)) }
+    }
+}
+
+/// The exchange of a call: the body is already in the request, and nothing goes out.
+class Unsent { }
+
+impl Exchange for Unsent {
+    fn read(self, out: *String, max: usize) -> Result<usize, http.HttpError> { return Result.Ok(0) }
+    fn declared(self) -> Option<u64> { return Option.None }
+    fn respond(self, response: *http.Response, body: *String) -> Result<bool, http.HttpError> { return Result.Ok(true) }
+    fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, http.HttpError> { return Result.Ok(true) }
+    fn write(self, data: str) -> Result<bool, http.HttpError> { return Result.Ok(true) }
+    fn finish(self) -> Result<bool, http.HttpError> { return Result.Ok(true) }
+    fn abort(self) { }
 }

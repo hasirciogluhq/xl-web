@@ -1,7 +1,6 @@
 // The server: requests over sockets on several threads, timeouts, streams and stopping.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, Result, Client, Response, format, threadStart, threadJoin, Thread
-from "std/http" import HttpError
+from "std" import String, Result, format, threadStart, threadJoin, Thread
 from "std/io" import fsWrite, fsRemove
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
@@ -138,7 +137,7 @@ fn fetches(p: *void) {
         expectTrue(t, fixed.endsWith("\r\n\r\nabc"))
         local size := 1500000                    // over the 1 MiB a server takes unless `maxBody` says otherwise
         local large := format("POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", size)
-        large.append(String(size as usize, b'x'))
+        large.append(&String(size as usize, b'x'))
         expectTrue(t, fetch(rt, large.asStr()).endsWith("\r\n\r\n1500000"))
         local over := fetch(rt, "POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1500001\r\n\r\n")
         expectTrue(t, over.startsWith("HTTP/1.1 413"))
@@ -165,7 +164,7 @@ fn files(t: *T) {
     server.host = "127.0.0.1"
     server.port = 0
     server.threads = 2
-    server.maxBody = 1500000
+    server.limits.maxBody = 1500000
     fileServer = &server as usize as *Server
     server.onListen = fn(s: *Server) {
         filePort = s.port

@@ -1,0 +1,142 @@
+// A socket of xl-fiber as the byte stream of xl-http, with the clock: how long each wait on the client may take depends on where
+// in a request the connection is.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TlsStream
+from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
+from "../tunnel" import TunnelControl
+from "limits" import ServerLimits
+
+define PIECE = 65536            // bytes written under one deadline
+define LINGER_MS = 1000
+define LINGER_BYTES = 262144
+
+/// What a connection reads and writes: a TCP or a TLS stream, or a fake in a test.
+export interface Socket {
+    fn receive(self, out: *String, max: usize) -> Result<usize, i32>
+    fn transmit(self, data: *String) -> Result<usize, i32>
+    /// No more will be sent.
+    fn shut(self)
+}
+
+impl Socket for TcpStream {
+    fn receive(self, out: *String, max: usize) -> Result<usize, i32> { return self.read(out, max) }
+    fn transmit(self, data: *String) -> Result<usize, i32> { return self.write(data) }
+    fn shut(self) { self.finish() }
+}
+
+impl Socket for TlsStream {
+    fn receive(self, out: *String, max: usize) -> Result<usize, i32> { return self.read(out, max) }
+    fn transmit(self, data: *String) -> Result<usize, i32> { return self.write(data) }
+    fn shut(self) { }                  // TLS has no half close here: `close` sends close_notify
+}
+
+/// Where a connection is, which says which deadline counts.
+export enum Phase: u8 {
+    Idle        // between two requests
+    Head        // the head of a request is arriving
+    Body        // its body is arriving
+    Tunnel      // the connection was taken over, or is HTTP/2
+}
+
+export class Link {
+    socket: Socket
+    ctx: *FiberContext
+    limits: *ServerLimits
+    closing: *bool              // of the server: it is stopping
+    phase: Phase
+    budget: i64                 // of waiting left for the head or the body
+    tunnelMs: i64               // for one read of a tunnel; 0: no limit
+    out: String                 // the piece being written
+
+    fn init(self, socket: Socket, ctx: *FiberContext, limits: *ServerLimits, closing: *bool) {
+        self.socket = socket
+        self.ctx = ctx
+        self.limits = limits
+        self.closing = closing
+        self.phase = Phase.Idle
+        self.budget = 0
+        self.tunnelMs = 0
+        self.out = String()
+    }
+
+    /// Moves to another phase; the head and the body start with their whole time.
+    fn expect(self, phase: Phase) {
+        self.phase = phase
+        self.budget = phase == Phase.Body ? self.limits.bodyTimeoutMs : self.limits.headerTimeoutMs
+    }
+
+    /// The time the next read may take; 0 for no limit, below 0 when the time is up.
+    fn allowance(self) -> i64 {
+        switch self.phase {
+            case Phase.Idle { return self.limits.idleTimeoutMs }
+            case Phase.Tunnel { return self.tunnelMs }
+            case Phase.Head, Phase.Body {
+                if self.budget <= 0 { return -1 }
+                return self.budget < self.limits.readTimeoutMs ? self.budget : self.limits.readTimeoutMs
+            }
+        }
+    }
+
+    fn receive(self, into: *String, max: usize, ms: i64) -> Result<usize, i32> {
+        if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
+        if ms == 0 || self.ctx == nil { return self.socket.receive(into, max) }        // no context: a test
+        local got: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        local out := &got
+        self.ctx.timeout(ms, || { *out = self.socket.receive(into, max) })
+        return got
+    }
+
+    /// Before the connection closes with data of the client still on the way: says that nothing more comes and takes what arrives
+    /// for a moment, so that the close does not reset the connection and lose the response.
+    fn linger(self) {
+        self.socket.shut()
+        local rest := String()
+        local taken: usize = 0
+        local until := nowMs() + LINGER_MS
+        while taken < LINGER_BYTES {
+            rest.clear()
+            local got := self.receive(&rest, 16384, until - nowMs() > 0 ? until - nowMs() : -1)
+            if got.isErr() || got.unwrap() == 0 { break }
+            taken += got.unwrap()
+        }
+    }
+}
+
+impl http.ByteStream for Link {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local ms := self.allowance()
+        local start := nowMs()
+        local got := self.receive(into, max, ms)
+        if self.phase == Phase.Idle {
+            if got.isOk() && got.unwrap() > 0 { self.expect(Phase.Head) }
+        } else if self.phase != Phase.Tunnel {
+            self.budget -= nowMs() - start
+        }
+        return got
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        if data.len == 0 { return Result.Ok(0) }
+        local n := data.len < PIECE ? data.len : PIECE
+        self.out.clear()
+        self.out.append(data[0..n])
+        local got: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        local out := &got
+        if self.ctx == nil {
+            got = self.socket.transmit(&self.out)
+        } else {
+            self.ctx.timeout(self.limits.writeTimeoutMs, || { *out = self.socket.transmit(&self.out) })
+        }
+        if got.isErr() { return got }
+        return Result.Ok(n)
+    }
+}
+
+impl TunnelControl for Link {
+    fn readTimeout(self, ms: i64) { self.tunnelMs = ms }
+    fn stopping(self) -> bool { return self.closing != nil && *self.closing }
+}

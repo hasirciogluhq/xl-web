@@ -1,4 +1,4 @@
-// Serves a Router over HTTP/1.1 on every CPU, with a fiber for each connection (xl-fiber).
+// Serves a Router on every CPU, with a fiber for each connection (xl-fiber), over TCP or TLS.
 //
 //     return serve(&app, 8080)
 //
@@ -6,26 +6,144 @@
 //
 //     local server := Server(&app)
 //     server.host = "127.0.0.1"
-//     server.port = 8080
+//     server.useTls("cert.pem", "key.pem")
+//     server.limits.maxBody = 8388608
 //     return server.run()
 //
 // A handler runs on the fiber of its connection. One that sleeps, connects or waits through `req.fiber()` holds up nobody; one that
 // computes or blocks for long holds up the other connections of its thread, see `blocking` in xl-fiber.
-from "std" import String, Vec, Result, Context, Mutex, mutexLock, mutexUnlock, println, eprintln, threadStart, threadJoin, threadValid
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/io/io" import println, eprintln
+from "std/thread/sync" import Mutex, mutexLock, mutexUnlock
+from "std/thread/thread" import threadStart, threadJoin, threadValid
 from "github.com/hasirciogluhq/xl-signal" import Outcome, Shutdown, shutdown
-from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
+from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
+from "github.com/hasirciogluhq/xl-fiber/sync" import Semaphore
 from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
-from "github.com/hasirciogluhq/xl-fiber/net" import TcpListener, listenTcp
-from "github.com/hasirciogluhq/xl-fiber/http" import HttpServer, fiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpListener, TcpStream, TlsListener, TlsStream, listenTcp, listenTls
+from "github.com/hasirciogluhq/xl-fiber" import ERR_CLOSED, ERR_CANCELLED
 from "router" import Router
+from "server/limits" import ServerLimits, defaultLimits
+from "server/link" import Link, Socket, Phase
+from "server/h1" import serveHttp1
 
-fn answer(app: *void, c: *Context) { (app as *Router).answer(c, fiberContext(c)) }
+define RETRY_MS = 10            // after an accept that failed, such as for too many open files
+
+/// One connection, from its accept to its end. It belongs to the thread of its worker.
+class Session {
+    tcp: TcpStream
+    link: *Link                 // nil until the handshake is done
+    task: Task
+    previous: *Session
+    next: *Session
+
+    // the socket is set here: assigning it to a session made empty would close what the zero bytes name, descriptor 0
+    fn init(self, tcp: TcpStream) {
+        self.tcp = tcp
+        self.link = nil
+        self.previous = nil
+        self.next = nil
+    }
+}
 
 /// What one thread serves with; on its stack.
-class Post {
+class Worker {
+    server: *Server
     ctx: *FiberContext
     listener: *TcpListener
-    http: *HttpServer
+    tls: *TlsListener           // nil without TLS
+    room: *Semaphore
+    sessions: *Session
+    closing: bool
+
+    fn accepting(self, group: *TaskGroup) {
+        while !self.closing {
+            if !self.room.acquire() { break }
+            if self.closing { break }
+            local got := self.listener.accept()
+            if got.isErr() {
+                self.room.release()
+                local error := got.unwrapErr()
+                if self.closing || error == ERR_CLOSED || error == ERR_CANCELLED { break }
+                self.ctx.sleepFor(RETRY_MS)
+                continue
+            }
+            local session := new Session(got.unwrap())
+            self.add(session)
+            local me := self
+            local task := group.spawn(move || {
+                me.connection(session)
+                me.remove(session)
+                delete session
+                me.room.release()
+            })
+            task.fiber.always = true          // a connection that was accepted is seen to its end, or closed by it
+            session.task = task
+        }
+    }
+
+    fn add(self, s: *Session) {
+        s.previous = nil
+        s.next = self.sessions
+        if self.sessions != nil { self.sessions.previous = s }
+        self.sessions = s
+    }
+
+    fn remove(self, s: *Session) {
+        if s.next != nil { s.next.previous = s.previous }
+        if s.previous != nil { s.previous.next = s.next } else { self.sessions = s.next }
+    }
+
+    fn connection(self, s: *Session) {
+        local peer := String()
+        local address := s.tcp.peer()
+        if address.isSome() {
+            local (ip, port) = address.unwrap()
+            peer = ip.toString()
+        }
+        local limits := &self.server.limits
+        if self.tls == nil {
+            local socket: Socket = &s.tcp
+            self.converse(s, socket, peer.asStr(), "")
+            return
+        }
+        // the handshake runs here, so that a silent client holds up nobody, and under a deadline
+        local shaken: Result<TlsStream, i32> = Result.Err(ERR_CANCELLED)
+        local out := &shaken
+        self.ctx.timeout(limits.handshakeTimeoutMs, || { *out = self.tls.handshake(&s.tcp) })
+        if shaken.isErr() { return }
+        local stream := shaken.unwrap()
+        local socket: Socket = &stream
+        local protocol := stream.protocol()
+        self.converse(s, socket, peer.asStr(), protocol.asStr())
+    }
+
+    /// Speaks HTTP over `socket`, which the handshake, if any, has agreed on `protocol` for (ALPN; "" without one).
+    fn converse(self, s: *Session, socket: Socket, peer: str, protocol: str) {
+        local link := new Link(socket, self.ctx, &self.server.limits, &self.closing)
+        defer delete link
+        s.link = link
+        defer s.link = nil
+        // only what `protocols` lists is agreed on; HTTP/2 gets its branch here
+        serveHttp1(self.server.app, link, self.ctx, peer)
+    }
+
+    /// Stops accepting and ends what is between two requests. Runs on a fiber of this thread, posted by `stop`.
+    fn close(self) {
+        self.closing = true
+        self.listener.close()
+        self.room.release()                     // wakes a loop that waits for room
+        local s := self.sessions
+        while s != nil {
+            if s.link == nil || s.link.phase == Phase.Idle || s.link.phase == Phase.Tunnel { s.task.cancel() }
+            s = s.next
+        }
+    }
 }
 
 /// What the thread that waits for a signal works with; on the stack of `run`.
@@ -51,15 +169,17 @@ export class Server {
     host: str                   // an IP address; "::" is every interface, IPv6 and IPv4
     port: u16                   // 0 lets the OS choose; then `onListen` finds the choice here
     threads: usize              // 0: one per CPU
-    timeoutMs: i64              // for each wait on a client: the next request, more of it, room to send
     graceMs: i64                // for the requests under way after `stop`
-    maxConnections: usize       // of each thread; more clients wait in the queue of the socket
-    maxBody: usize              // bytes of a request body as it is sent; a larger one is answered 413
+    limits: ServerLimits
     signals: bool               // Ctrl+C and SIGTERM call `stop`, a second one ends the program at once; false leaves them to you
     onListen: fn(*Server)       // called when connections are accepted; it prints the address unless you set it
+    certificate: str            // PEM files; "" for plain TCP
+    key: str
 
     lock: Mutex
-    posts: Vec<Post>
+    workers: Vec<*Worker>
+    accepting: usize            // workers that have not stopped accepting
+    first: *TcpListener         // the listening socket the workers share
     stopping: bool
 
     fn init(self, app: *Router) {
@@ -67,26 +187,73 @@ export class Server {
         self.host = "::"
         self.port = 8080
         self.threads = 0
-        self.timeoutMs = 60000
         self.graceMs = 10000
-        self.maxConnections = 10000
-        self.maxBody = 1048576
+        self.limits = defaultLimits()
         self.signals = true
         self.onListen = announce
-        self.posts = Vec<Post>()
+        self.certificate = ""
+        self.key = ""
+        self.workers = Vec<*Worker>()
+        self.accepting = 0
+        self.first = nil
         self.stopping = false
     }
 
-    /// Serves until `stop` or a signal; the calling thread waits. 0, or 1 when the address cannot be listened on.
+    /// Serve HTTPS with the certificate chain and the private key of these PEM files, which must live as long as the server.
+    fn useTls(self, certificate: str, key: str) {
+        self.certificate = certificate
+        self.key = key
+    }
+
+    /// Serves until `stop` or a signal; the calling thread waits. 0, or 1 when the address cannot be listened on or the
+    /// certificate cannot be loaded.
     fn run(self) -> i32 {
         local main := FiberContext()
-        local got := self.listen(&main)
-        if got.isErr() {
-            eprintln("xl-web: cannot listen on {} port {} (error {})", self.host, self.port as u64, got.unwrapErr())
-            return 1
+        if self.certificate.len == 0 {
+            local got := self.listenPlain(&main)
+            if got.isErr() { return self.cannotListen(got.unwrapErr()) }
+            local listener := got.unwrap()
+            return self.serveOn(&listener, nil)
         }
-        local listener := got.unwrap()
+        local got := self.listenSecure(&main)
+        if got.isErr() { return self.cannotListen(got.unwrapErr()) }
+        local tls := got.unwrap()
+        return self.serveOn(&tls.tcp, &tls)
+    }
+
+    fn listenPlain(self, main: *FiberContext) -> Result<TcpListener, i32> {
+        local first := listenTcp(main, String(self.host), self.port)
+        if first.isOk() { return first }
+        local error := first.unwrapErr()
+        if !self.fallBack(error) { return Result.Err(error) }
+        return listenTcp(main, String(self.host), self.port)
+    }
+
+    fn listenSecure(self, main: *FiberContext) -> Result<TlsListener, i32> {
+        local protocols := Vec<String>()
+        protocols.push(String("http/1.1"))
+        local first := listenTls(main, String(self.host), self.port, String(self.certificate), String(self.key), protocols.clone())
+        if first.isOk() { return first }
+        local error := first.unwrapErr()
+        if !self.fallBack(error) { return Result.Err(error) }
+        return listenTls(main, String(self.host), self.port, String(self.certificate), String(self.key), protocols.clone())
+    }
+
+    fn cannotListen(self, error: i32) -> i32 {
+        eprintln("xl-web: cannot listen on {} port {} (error {})", self.host, self.port as u64, error)
+        return 1
+    }
+
+    /// Whether "::" failed for want of IPv6 and "0.0.0.0" is to be tried instead.
+    fn fallBack(self, error: i32) -> bool {
+        if self.host != "::" || !withoutIpv6(error) { return false }
+        self.host = "0.0.0.0"
+        return true
+    }
+
+    fn serveOn(self, listener: *TcpListener, tls: *TlsListener) -> i32 {
         self.port = listener.port()
+        self.first = listener
         if self.signals {
             local taken := shutdown()
             switch taken {
@@ -96,7 +263,7 @@ export class Server {
                     w.asked = &asked
                     w.ended = 0
                     local thread := threadStart(watch, &w as *void)
-                    self.serveOn(&listener)
+                    self.threadsServe(tls)
                     __builtin_atomicStore(&w.ended, 1, MemoryOrder.release)
                     if threadValid(thread) { threadJoin(thread) }
                     return 0
@@ -104,87 +271,89 @@ export class Server {
                 case Outcome.Err(e) { }         // no signals to take here: serve without them
             }
         }
-        self.serveOn(&listener)
+        self.threadsServe(tls)
         return 0
     }
 
     /// Serves on every thread until `stop`.
-    fn serveOn(self, l: *TcpListener) {
+    fn threadsServe(self, tls: *TlsListener) {
         local rt := Runtime(self.threads)
         local me := self
-        for i in 0..rt.threadCount() {
-            rt.spawnOn(i, move |ctx: *FiberContext| { me.work(ctx, l) })
+        local count := rt.threadCount()
+        self.accepting = count
+        for i in 0..count {
+            rt.spawnOn(i, move |ctx: *FiberContext| { me.work(ctx, tls, count) })
         }
         local ready := self.onListen
         ready(self)
         rt.wait()
     }
 
-    fn listen(self, main: *FiberContext) -> Result<TcpListener, i32> {
-        local first := listenTcp(main, String(self.host), self.port)
-        if first.isOk() || self.host != "::" { return first }
-        local error := first.unwrapErr()
-        if !withoutIpv6(error) { return Result.Err(error) }
-        self.host = "0.0.0.0"
-        return listenTcp(main, String(self.host), self.port)
-    }
+    fn work(self, ctx: *FiberContext, tls: *TlsListener, count: usize) {
+        local listener := self.first.share(ctx)
+        local share := self.limits.maxConnections / count
+        local room := Semaphore(ctx, share > 0 ? share : 1)
+        local group := TaskGroup(ctx)
+        local worker := Worker()
+        worker.server = self
+        worker.ctx = ctx
+        worker.listener = &listener
+        worker.tls = tls
+        worker.room = &room
+        worker.sessions = nil
+        worker.closing = false
 
-    fn work(self, ctx: *FiberContext, shared: *TcpListener) {
-        local listener := shared.share(ctx)
-        local http := HttpServer(ctx, self.app as *void, answer)
-        http.timeoutMs = self.timeoutMs
-        http.maxConnections = self.maxConnections
-        http.maxBody = self.maxBody
-        local post := Post()
-        post.ctx = ctx
-        post.listener = &listener
-        post.http = &http
         mutexLock(&self.lock)
         local late := self.stopping
-        if !late { self.posts.push(post) }
+        if !late { self.workers.push(&worker) }
         mutexUnlock(&self.lock)
-        if !late {
-            http.serve(&listener)           // also returns when interrupted, not only closed
-            self.forget(&http)
-        }
+        if !late { worker.accepting(&group) }
+
+        // the last thread to stop accepting closes the socket, so that new clients are refused and not left waiting
+        mutexLock(&self.lock)
+        self.accepting--
+        if self.accepting == 0 && self.stopping { self.first.close() }
+        mutexUnlock(&self.lock)
+
+        ctx.timeout(self.graceMs, || { group.wait() })
+        // what is left is cancelled; dropping the group waits for it, and then `stop` must no longer find this worker
+        group.cancel()
+        group.wait()
+        self.forget(&worker)
     }
 
-    /// Takes the post of `http` out of the list. After it, `closePost` finds nothing and does not touch the frame of `work`.
-    fn forget(self, http: *HttpServer) {
+    fn forget(self, worker: *Worker) {
         mutexLock(&self.lock)
-        for i in 0..self.posts.length() {
-            if (*self.posts.get(i)).http == http {
-                local gone := self.posts.swapRemove(i)
+        for i in 0..self.workers.length() {
+            if *self.workers.get(i) == worker {
+                local gone := self.workers.swapRemove(i)
                 break
             }
         }
         mutexUnlock(&self.lock)
     }
 
-    /// Runs on the fiber of a worker, posted by `stop`: closes its listener, unless `work` has returned already.
-    fn closePost(self, listener: *TcpListener, http: *HttpServer, grace: i64) {
+    /// Runs on a fiber of the thread of `worker`, unless that thread has finished meanwhile.
+    fn closePost(self, worker: *Worker) {
         mutexLock(&self.lock)
-        local listening := false
-        for p in self.posts {
-            if p.http == http { listening = true }
-        }
-        if listening {
-            http.timeoutMs = grace              // what `serve` waits for after a close
-            listener.close()
+        local alive := false
+        for w in self.workers {
+            if *w == worker { alive = true }
         }
         mutexUnlock(&self.lock)
+        // only this thread removes `worker`, so it stays
+        if alive { worker.close() }
     }
 
-    /// Ends `run`: no new connections, idle ones end at once, requests under way have `graceMs` to finish. From any thread, also from a
-    /// handler and before `run` listens; a second call does nothing.
+    /// Ends `run`: no new connections, idle ones end at once, requests under way have `graceMs` to finish. From any thread, also
+    /// from a handler and before `run` listens; a second call does nothing.
     fn stop(self) {
         mutexLock(&self.lock)
         if !self.stopping {
             self.stopping = true
-            local grace := self.graceMs
-            for p in self.posts {
-                local (me, listener, http) = (self, p.listener, p.http)
-                p.ctx.postRemote(move || { me.closePost(listener, http, grace) })
+            for w in self.workers {
+                local (me, worker) = (self, *w)
+                worker.ctx.postRemote(move || { me.closePost(worker) })
             }
         }
         mutexUnlock(&self.lock)
@@ -204,7 +373,7 @@ fn withoutIpv6(error: i32) -> bool {
 }
 
 fn announce(s: *Server) {
-    println("listening on http://localhost:{} ({})", s.port as u64, s.host)
+    println("listening on {}://localhost:{} ({})", s.certificate.len == 0 ? "http" : "https", s.port as u64, s.host)
 }
 
 /// Serves `app` on every interface and CPU until the program ends.

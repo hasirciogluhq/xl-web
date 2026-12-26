@@ -1,12 +1,12 @@
 // Routing, groups, middleware order, what handlers may return, and the request and response helpers; without a socket.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
-from "std" import String, Vec, Option, HttpStream, format, serveStream, Context
+from "std" import String, Vec, Option, format
 from "std/collections/result" import Result
 from "github.com/hasirciogluhq/xl-web/json" import jsonable
 from "github.com/hasirciogluhq/xl-web/request" import Request
 from "github.com/hasirciogluhq/xl-web/response" import Response, Problem, Cookie, BodyWriter, problem, text, json, empty, redirect, stream, events
 from "github.com/hasirciogluhq/xl-web/router" import Router, Next
-from "github.com/hasirciogluhq/xl-web/testing" import Call, get
+from "github.com/hasirciogluhq/xl-web/testing" import Call, get, overWire
 
 @jsonable
 class NewUser {
@@ -52,8 +52,8 @@ fn methods(t: *T) {
     local put := Call("PUT", "/a/b")
     local r := put.send(&app)
     expectEq(t, r.status as i64, 405)
-    expectEqStr(t, r.headers.get("allow").asStr(), "POST, GET, HEAD, OPTIONS")
-    expectEqStr(t, r.headers.get("Content-Type").asStr(), "application/problem+json")
+    expectEqStr(t, r.header("allow"), "POST, GET, HEAD, OPTIONS")
+    expectEqStr(t, r.header("Content-Type"), "application/problem+json")
     local options := Call("OPTIONS", "/a/b")
     expectEq(t, options.send(&app).status as i64, 204)
     expectEqStr(t, get(&app, "/x").body.asStr(), "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404}")
@@ -97,10 +97,11 @@ fn middleware(t: *T) {
     c.header("x-key", "k")
     local r := c.send(&app)
     expectEqStr(t, r.body.asStr(), "seven")
-    expectEqStr(t, r.headers.get("X-Seen").asStr(), "yes")
+    expectEqStr(t, r.header("X-Seen"), "yes")
     expectEqStr(t, log.asStr(), "123h4")
     log.clear()
-    expectEqStr(t, get(&app, "/api/none").headers.get("X-Seen").asStr(), "yes")
+    local none := get(&app, "/api/none")
+    expectEqStr(t, none.header("X-Seen"), "yes")
     expectEqStr(t, log.asStr(), "14")
     local root := Call("GET", "/api/v1")
     root.header("X-Key", "k")
@@ -132,7 +133,7 @@ fn typed(t: *T) {
     c.body = String("{\"name\":5}")
     r = c.send(&app)
     expectEq(t, r.status as i64, 422)
-    expectEqStr(t, r.body.asStr(), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Entity\",\"status\":422,\"detail\":\"name: expected a string\"}")
+    expectEqStr(t, r.body.asStr(), "{\"type\":\"about:blank\",\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\"name: expected a string\"}")
     c.body = String("{\"name\"")
     expectEq(t, c.send(&app).status as i64, 400)
     expectEqStr(t, get(&app, "/half/9").body.asStr(), "4")
@@ -151,37 +152,15 @@ fn fields(t: *T) {
     c.header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
     c.header("Cookie", "x=1; sid=ab=c")
     c.body = String("a=%C3%A7&b=2")
+    expectEq(t, c.body.length() as i64, 12)
     expectEqStr(t, c.send(&app).body.asStr(), "a&b c|-|ç|ab=c")
 }
 
-/// A client that sent everything already and keeps what it is told.
-class Tape { input: String
-    output: String }
-
-impl HttpStream for Tape {
-    fn read(self, into: *String) -> isize {
-        local n := self.input.length()
-        into.append(&self.input)
-        self.input.clear()
-        return n as isize
-    }
-    fn write(self, data: *String) -> bool {
-        self.output.append(data)
-        return true
-    }
-    fn remote(self) -> String { return String("192.0.2.7") }
-}
-
-fn answerOn(app: *void, c: *Context) { (app as *Router).answer(c, nil) }
-
 /// What the server sends for the raw request, without the Date header.
 fn exchange(app: *Router, request: str) -> String {
-    local tape := Tape()
-    tape.input = String(request)
-    tape.output = String()
-    serveStream(app as *void, answerOn, tape)
+    local raw := overWire(app, request)
     local out := String()
-    for line in tape.output.split("\r\n") {
+    for line in raw.split("\r\n") {
         if line.startsWith("Date: ") { continue }
         out.append(line)
         out.append("\n")
@@ -208,12 +187,12 @@ fn wire(t: *T) {
     })
     app.get("/ev", |req: *Request| events(|w: *BodyWriter| { w.event("tick", &String("a\nb")) }))
     expectEqStr(t, exchange(&app, "GET /hi HTTP/1.1\r\nHost: a\r\n\r\nHEAD /hi HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").asStr(),
-        "HTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nContent-Length: 2\nConnection: keep-alive\n\nhiHTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nContent-Length: 2\nConnection: close\n\n\n")
-    expectEqStr(t, exchange(&app, "GET /none HTTP/1.1\r\nHost: a\r\n\r\n").asStr(), "HTTP/1.1 204 No Content\nConnection: keep-alive\n\n\n")
+        "HTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nContent-Length: 2\n\nhiHTTP/1.1 200 OK\nContent-Type: text/plain; charset=utf-8\nConnection: close\nContent-Length: 2\n\n\n")
+    expectEqStr(t, exchange(&app, "GET /none HTTP/1.1\r\nHost: a\r\n\r\n").asStr(), "HTTP/1.1 204 No Content\n\n\n")
     expectEqStr(t, exchange(&app, "GET /go HTTP/1.1\r\nHost: a\r\n\r\n").asStr(),
-        "HTTP/1.1 303 See Other\nLocation: /hiX-Evil: 1\nSet-Cookie: sid=1; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Lax\nContent-Length: 0\nConnection: keep-alive\n\n\n")
+        "HTTP/1.1 303 See Other\nLocation: /hiX-Evil: 1\nSet-Cookie: sid=1; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Lax\nContent-Length: 0\n\n\n")
     expectEqStr(t, exchange(&app, "GET /count?n HTTP/1.1\r\nHost: a\r\n\r\n").asStr(),
-        "HTTP/1.1 200 OK\nContent-Type: text/plain\nTransfer-Encoding: chunked\nConnection: keep-alive\n\n2\n0;\n2\n1;\n2\n2;\n0\n\n\n")
+        "HTTP/1.1 200 OK\nContent-Type: text/plain\nTransfer-Encoding: chunked\n\n2\n0;\n2\n1;\n2\n2;\n0\n\n\n")
     expectTrue(t, exchange(&app, "GET /ev HTTP/1.1\r\nHost: a\r\n\r\n").contains("event: tick\ndata: a\ndata: b\n\n"))
 }
 

@@ -16,11 +16,15 @@
 // A handler is a function, a closure or an object with `fn ()`, called with `(*Request)`; it returns what `respond` takes. Middleware is
 // the same with `(*Request, *Next)`. An object is copied for each request: what it changes or owns is behind a pointer. Requests are
 // answered on several threads at once: routes are added before serving, and state that handlers change needs a lock.
-from "std" import String, Vec, Context, serveStream, HttpStream, format, panic
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/str/fmtspec" import format
 from "std/str/str" import view
-from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "std" import panic
+from "std/io/io" import eprintln
+from "target" import rawPath, isEncoded, decode
 from "request" import Request
-from "response" import Response, hold, release, respond, problem, empty, send
+from "response" import Response, hold, release, respond, problem, empty
 
 /// A middleware on the heap.
 class Layer {
@@ -44,6 +48,8 @@ class Route {
     pattern: String
     names: Vec<String>
     group: *Group
+    streamed: bool              // its handler reads the body itself
+    maxBody: u64                // of a streamed route
     f: *void
     call: fn(*void, *Request) -> Response
     free: fn(*void)
@@ -102,11 +108,13 @@ class Table {
     root: *Node
     groups: Vec<*Group>         // the first is the router's own
     missing: *Route             // answers what no route does; or nil
+    streamedMax: u64            // the largest body a streamed route takes
 
     fn init(self) {
         self.root = new Node(String())
         self.groups = Vec<*Group>()
         self.missing = nil
+        self.streamedMax = 0
     }
 
     fn drop(self) {
@@ -157,7 +165,10 @@ class Table {
                 if node.rest == nil { node.rest = new Node(String()) }
                 node = node.rest
             } else {
-                local next := child(node, s)
+                local next: *Node = nil
+                for n in node.fixed {                       // patterns are compared as written
+                    if (*n).segment.equals(s) { next = *n }
+                }
                 if next == nil {
                     next = new Node(String(s))
                     node.fixed.push(next)
@@ -177,7 +188,16 @@ fn segmentEnd(path: str, at: usize) -> usize {
     return end
 }
 
+/// The fixed segment below `node` that `segment` of a request names. An encoded segment is decoded for the comparison, so
+/// `/%61dmin` is `/admin`; an encoded slash becomes part of the segment and matches no route's segment.
 fn child(node: *Node, segment: str) -> *Node {
+    if isEncoded(segment) {
+        local plain := decode(segment, false, false)
+        for n in node.fixed {
+            if (*n).segment.equals(&plain) { return *n }
+        }
+        return nil
+    }
     for n in node.fixed {
         if (*n).segment.equals(segment) { return *n }
     }
@@ -249,7 +269,8 @@ export class Next {
 fn unmatched(table: *Table, req: *Request) -> Response {
     local allowed := Vec<String>()
     local values := Vec<str>()
-    if req.path().len > 0 && req.path()[0] == b'/' { match(table.root, "", req.path(), 1, &values, &allowed) }
+    local path := rawPath(req.head.target.asStr())
+    if path.len > 0 && path[0] == b'/' { match(table.root, "", path, 1, &values, &allowed) }
     if allowed.length() == 0 {
         if table.missing == nil { return respond(problem(404, "")) }
         local call := table.missing.call
@@ -321,6 +342,8 @@ export class Router {
         r.pattern = pattern
         r.names = Vec<String>()
         r.group = self.group_
+        r.streamed = false
+        r.maxBody = 0
         r.f = hold(handler)
         r.call = callHandler<F>
         r.free = release<F>
@@ -332,6 +355,23 @@ export class Router {
     fn put<F>(self, path: str, handler: F) { self.route("PUT", path, handler) }
     fn patch<F>(self, path: str, handler: F) { self.route("PATCH", path, handler) }
     fn delete<F>(self, path: str, handler: F) { self.route("DELETE", path, handler) }
+
+    /// A route whose handler reads the body itself, with `req.read` or `req.multipart`, up to `maxBody` bytes. Every other route
+    /// has the whole body before its first middleware runs, up to the limit of the server.
+    fn streamed<F>(self, method: str, path: str, maxBody: u64, handler: F) {
+        local pattern := self.group_.prefix.clone()
+        if path.len > 0 && !(path == "/" && pattern.length() > 0) { pattern.append(path) }
+        local r := self.makeRoute(method, pattern, handler)
+        r.streamed = true
+        r.maxBody = maxBody
+        if maxBody > self.table.streamedMax { self.table.streamedMax = maxBody }
+        self.table.add(r)
+    }
+
+    /// The largest body any route takes when the others take `standard` bytes.
+    fn bodyCeiling(self, standard: u64) -> u64 {
+        return self.table.streamedMax > standard ? self.table.streamedMax : standard
+    }
 
     /// Answers every path that no route has. Without it that is a 404 problem.
     fn missing<F>(self, handler: F) {
@@ -345,7 +385,7 @@ export class Router {
         next.table = self.table
         next.route = nil
         next.at = 0
-        local path := req.path()
+        local path := rawPath(req.head.target.asStr())
         if path.len > 0 && path[0] == b'/' {
             next.route = match(self.table.root, req.method(), path, 1, &req.values, nil)
             if next.route == nil && req.method() == "HEAD" { next.route = match(self.table.root, "GET", path, 1, &req.values, nil) }
@@ -354,14 +394,26 @@ export class Router {
         if next.route != nil {
             req.route = next.route.pattern.asStr()
             req.names = &next.route.names
+            req.decodeValues()
+            if next.route.streamed {
+                req.limit = next.route.maxBody
+            } else {
+                local loaded := req.load()
+                if loaded.isErr() { return respond(loaded.unwrapErr()) }
+            }
         }
         return next.run(req)
     }
 
-    /// Answers the exchange `c`; `ctx` is what `req.fiber()` returns.
-    fn answer(self, c: *Context, ctx: *FiberContext) {
-        local req := Request(c, ctx)
-        local r := self.handle(&req)
-        send(&r, c)
+    /// `handle` for a server: a panic in a handler or a middleware is a 500, and the message goes to standard error.
+    fn answer(self, req: *Request) -> Response {
+        local r := empty(500)
+        try {
+            r = self.handle(req)
+        } catch message {
+            eprintln("xl-web: panic in {} {}: {}", req.method(), rawPath(req.head.target.asStr()), message)
+            return respond(problem(500, ""))
+        }
+        return r
     }
 }

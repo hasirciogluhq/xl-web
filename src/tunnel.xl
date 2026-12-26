@@ -1,0 +1,24 @@
+// A connection that left HTTP: what a route that switches protocols is handed after the 101 (or the 2xx of HTTP/2).
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+
+/// What the server still decides about a connection that was taken over.
+export interface TunnelControl {
+    /// How long each read may wait, in milliseconds; 0 for no limit. A read that ran out of time may be repeated.
+    fn readTimeout(self, ms: i64)
+    /// Whether the server is stopping: waits end early, and what is left to do is to say goodbye.
+    fn stopping(self) -> bool
+}
+
+/// The raw stream of a taken connection. The handler runs on the fiber of the connection; the connection closes when it returns.
+export class Tunnel {
+    stream: http.ByteStream
+    control: TunnelControl
+    ctx: *FiberContext
+
+    fn init(self, stream: http.ByteStream, control: TunnelControl, ctx: *FiberContext) {
+        self.stream = stream
+        self.control = control
+        self.ctx = ctx
+    }
+}

@@ -1,0 +1,60 @@
+// A program that depends on xl-web the way a user's does: a server, one request to it over TCP, and the end. A dependency is
+// built without its tests, so this also shows that nothing outside them needs what only tests have.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/io/io" import println
+from "std/thread/thread" import threadStart, threadJoin, Thread
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Server, json, jsonable, logger, recover
+
+@jsonable
+class Greeting {
+    text: String
+}
+
+global port: u16
+global current: *Server
+global client: Thread
+global ok: bool = false
+
+fn talk(p: *void) {
+    local ctx := FiberContext()
+    local c := &ctx
+    ctx.spawn(move || {
+        local stream := connectTcp(c, String("127.0.0.1"), port).unwrap()
+        stream.write(String("GET /hello/you HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+        local all := String()
+        stream.readAll(&all)
+        ok = all.startsWith("HTTP/1.1 200 OK") && all.endsWith("{\"text\":\"hello you\"}")
+        current.stop()
+    })
+    ctx.run()
+}
+
+@entry fn main() -> i32 {
+    local app := new Router()
+    defer delete app
+    app.use(logger)
+    app.use(recover)
+    app.get("/hello/:name", |req: *Request| {
+        local greeting := Greeting()
+        greeting.text = format("hello {}", req.param("name"))
+        return json(&greeting)
+    })
+    local server := new Server(app)
+    defer delete server
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    server.signals = false
+    current = server
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(talk, nil)
+    }
+    if server.run() != 0 { return 1 }
+    threadJoin(client)
+    println(ok ? "the consumer got its answer" : "the consumer got a wrong answer")
+    return ok ? 0 : 1
+}

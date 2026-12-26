@@ -1,0 +1,91 @@
+// A load generator for bench/server.xl: keep-alive clients on one thread.
+//     load            32 connections for 3 seconds: requests per second and latency
+//     load idle N     opens N connections, sends one request on each and holds them for 10 seconds
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/io/io" import println
+from "std/str/str" import fromC
+from "std/str/num" import toI64
+from "std/sys" import sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+
+define PORT = 18089
+define CONNECTIONS = 32
+define SECONDS = 3
+define REQUEST = "GET /hello/you HTTP/1.1\r\nHost: a\r\n\r\n"
+
+/// Sends one request and reads its whole response; false when the connection failed.
+fn exchange(c: *TcpStream) -> bool {
+    if c.write(String(REQUEST)).isErr() { return false }
+    local length: i64 = 0
+    local status := c.readLine(8192)
+    if status.isErr() { return false }
+    local first := status.unwrap()
+    if first.isNone() || !first.unwrap().startsWith("HTTP/1.1 200") { return false }
+    while true {
+        local got := c.readLine(8192)
+        if got.isErr() { return false }
+        local line := got.unwrap()
+        if line.isNone() { return false }
+        local text := line.unwrap()
+        if text.length() == 0 { break }
+        if text.toLowerAscii().startsWith("content-length: ") {
+            local digits := text.slice(16, text.length() - 16)
+            if !toI64(&digits, &length) { return false }
+        }
+    }
+    local body := String()
+    return c.readExact(&body, length as usize).isOk()
+}
+
+fn load(ctx: *FiberContext) {
+    local times := Vec<i64>()
+    times.reserve(4000000)
+    local all := &times
+    local end := sysClockNanos() + SECONDS as i64 * 1000000000
+    for i in 0..CONNECTIONS {
+        ctx.spawn(move || {
+            local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
+            while sysClockNanos() < end {
+                local start := sysClockNanos()
+                if !exchange(&c) { break }
+                all.push(sysClockNanos() - start)
+            }
+        })
+    }
+    ctx.run()
+    times.sort()
+    local n := times.length()
+    if n == 0 {
+        println("no request was answered")
+        return
+    }
+    println("requests {} rps {} p50us {} p99us {}", n as u64, n as u64 / SECONDS, *times.get(n / 2) / 1000,
+        *times.get(n * 99 / 100) / 1000)
+}
+
+fn idle(ctx: *FiberContext, count: i64) {
+    for i in 0..count {
+        ctx.spawn(move || {
+            local c := connectTcp(ctx, String("127.0.0.1"), PORT).unwrap()
+            exchange(&c)
+            ctx.sleepFor(10000)
+        })
+    }
+    ctx.run()
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local ctx := FiberContext()
+    ctx.stackSize = 65536
+    local count: i64 = 0
+    if argc > 2 {
+        local digits := String(fromC(argv[2]))
+        if !toI64(&digits, &count) { return 1 }
+        idle(&ctx, count)
+        return 0
+    }
+    load(&ctx)
+    return 0
+}

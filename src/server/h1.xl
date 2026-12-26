@@ -1,0 +1,134 @@
+// One HTTP/1.1 connection: requests one after another, pipelined or not, until either side ends it.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/io/io" import eprintln
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../exchange" import Exchange
+from "../request" import Request
+from "../response" import Response, send, headOf, problem, respond
+from "../router" import Router
+from "../tunnel" import Tunnel, TunnelControl
+from "limits" import ServerLimits
+from "link" import Link, Phase
+
+/// The exchange of the request a connection is on.
+class H1Exchange {
+    conn: *http.ServerConnection
+    link: *Link
+    aborted: bool               // the response was given up: nothing more may follow
+
+    fn init(self, conn: *http.ServerConnection, link: *Link) {
+        self.conn = conn
+        self.link = link
+        self.aborted = false
+    }
+
+    fn stopping(self) -> bool { return self.link.closing != nil && *self.link.closing }
+
+    /// A server that is stopping says that this answer is the last one.
+    fn mark(self, response: *http.Response) {
+        if self.stopping() && response.status != 101 { response.headers.add("Connection", "close") }
+    }
+}
+
+impl Exchange for H1Exchange {
+    fn read(self, out: *String, max: usize) -> Result<usize, http.HttpError> { return self.conn.read(out, max) }
+    fn declared(self) -> Option<u64> { return self.conn.reader.remaining() }
+
+    fn respond(self, response: *http.Response, body: *String) -> Result<bool, http.HttpError> {
+        self.mark(response)
+        return self.conn.respond(response, body)
+    }
+
+    fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, http.HttpError> {
+        self.mark(response)
+        self.conn.start(response, size)?
+        return self.conn.flush()
+    }
+
+    fn write(self, data: str) -> Result<bool, http.HttpError> {
+        self.conn.write(data)?
+        return self.conn.flush()
+    }
+
+    fn finish(self) -> Result<bool, http.HttpError> { return self.conn.finish() }
+    fn abort(self) { self.aborted = true }
+}
+
+/// Serves the requests of `link` until the connection is over. `peer` is the address of the client.
+export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
+    local stream: http.ByteStream = link
+    local conn := http.ServerConnection(stream)
+    local limits := link.limits
+    conn.limits.maxHead = limits.maxHead
+    conn.limits.maxHeaders = limits.maxHeaders
+    conn.limits.maxBody = app.bodyCeiling(limits.maxBody)
+    local control: TunnelControl = link
+    while !control.stopping() {
+        link.expect(conn.wire.buffered() > 0 ? Phase.Head : Phase.Idle)
+        local got := conn.readRequest()
+        if got.isErr() {
+            local error := got.unwrapErr()
+            if http.statusFor(&error) != 0 {
+                conn.refuse(&error)
+                link.linger()
+            }
+            return
+        }
+        local next := got.unwrap()
+        if next.isNone() { return }
+        local head := next.unwrap()
+        link.expect(Phase.Body)
+
+        local exchange := H1Exchange(&conn, link)
+        local io: Exchange = &exchange
+        local req := Request(&head, io, ctx)
+        req.peer = peer
+        req.limit = limits.maxBody
+        local response := app.answer(&req)
+        if response.switched != nil {
+            if conn.wantsUpgrade() {
+                switchProtocols(&conn, &exchange, link, ctx, &response)
+                return
+            }
+            local refusal := respond(problem(426, "this address speaks another protocol"))
+            refusal.headers.set("Upgrade", response.header("Upgrade"))
+            send(&refusal, io, false)
+        } else {
+            send(&response, io, req.method() == "HEAD")
+        }
+        if exchange.aborted { return }
+        if !conn.isReusable() {
+            if !conn.reader.done() { link.linger() }
+            return
+        }
+    }
+}
+
+/// Sends the 101 and runs what takes the connection over, on this fiber. The request stays valid while it runs.
+fn switchProtocols(conn: *http.ServerConnection, exchange: *H1Exchange, link: *Link, ctx: *FiberContext, response: *Response) {
+    local head := headOf(response)
+    local started := conn.start(&head, http.BodySize.Empty)
+    if started.isErr() {
+        local error := started.unwrapErr()
+        eprintln("xl-web: cannot switch protocols: {}", &http.describe(&error))
+        conn.respond(&http.Response(500), &String())
+        return
+    }
+    if conn.finish().isErr() { return }
+    local upgraded := conn.upgrade()
+    if upgraded.isNone() { return }
+    local raw := upgraded.unwrap()
+    local stream: http.ByteStream = &raw
+    link.expect(Phase.Tunnel)
+    local control: TunnelControl = link
+    local tunnel := Tunnel(stream, control, ctx)
+    local run := response.run
+    try {
+        run(response.switched, &tunnel)
+    } catch message {
+        eprintln("xl-web: panic on an upgraded connection: {}", message)
+    }
+}

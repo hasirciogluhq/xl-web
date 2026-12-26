@@ -1,0 +1,22 @@
+// What a request and its response travel over, whatever the version of HTTP: one request body to read and one response to send.
+// HTTP/1.1 and HTTP/2 each have an implementation in `server`, and tests have one in memory.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+
+export interface Exchange {
+    /// Appends at least one and at most `max` bytes of the request body: the count, 0 at its end.
+    fn read(self, out: *String, max: usize) -> Result<usize, http.HttpError>
+    /// The bytes of the body that are still to come; None when the request does not say.
+    fn declared(self) -> Option<u64>
+    /// Sends a whole response.
+    fn respond(self, response: *http.Response, body: *String) -> Result<bool, http.HttpError>
+    /// Sends the head of a response whose body follows with `write` and `finish`.
+    fn start(self, response: *http.Response, size: http.BodySize) -> Result<bool, http.HttpError>
+    /// Sends a part of the body now.
+    fn write(self, data: str) -> Result<bool, http.HttpError>
+    fn finish(self) -> Result<bool, http.HttpError>
+    /// Gives up a response that cannot be completed, so that the client does not take it for a whole one.
+    fn abort(self)
+}

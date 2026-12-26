@@ -1,0 +1,308 @@
+// multipart/form-data (RFC 7578): a parser that takes the body as it comes, with limits on the number of parts and on their heads.
+//
+//     local form := req.multipart()?
+//     while form.next()? {
+//         local piece := String()
+//         while form.read(&piece, 65536)? > 0 { file.write(&piece); piece.clear() }
+//     }
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "response" import Problem, problem
+
+define PIECE = 16384
+define MAX_BOUNDARY = 70             // RFC 2046 section 5.1.1
+
+/// Where the bytes of a body come from.
+export interface BodySource {
+    /// Appends at least one and at most `max` bytes to `out`: the count, 0 at the end.
+    fn take(self, out: *String, max: usize) -> Result<usize, Problem>
+}
+
+/// One part, with its data.
+export class Part {
+    name: String
+    filename: Option<String>     // without any directory; "" for a name that is only dots
+    contentType: String          // "text/plain" when the part does not say
+    data: String
+}
+
+export class Multipart {
+    source: BodySource
+    delimiter: String            // CRLF, two dashes and the boundary
+    buffer: String               // received, from `at` on not used
+    at: usize
+    ended: bool                  // the source has no more
+    inPart: bool
+    finished: bool
+    count: usize
+    maxParts: usize              // 100
+    maxHeader: usize             // bytes of the head of one part, 8192
+    name: String                 // of the current part
+    filename: Option<String>
+    contentType: String
+
+    fn init(self, source: BodySource, boundary: str) {
+        self.source = source
+        self.delimiter = String("\r\n--")
+        self.delimiter.append(boundary)
+        self.buffer = String("\r\n")             // so that the first delimiter looks like the others
+        self.at = 0
+        self.ended = false
+        self.inPart = false
+        self.finished = false
+        self.count = 0
+        self.maxParts = 100
+        self.maxHeader = 8192
+        self.name = String()
+        self.filename = Option.None
+        self.contentType = String()
+    }
+
+    /// A parser for a body with this `Content-Type`: 415 when it is not multipart/form-data, 400 without a usable boundary.
+    static fn open(source: BodySource, contentType: str) -> Result<Multipart, Problem> {
+        local end: usize = 0
+        while end < contentType.len && contentType[end] != b';' { end++ }
+        local media := String(contentType[0..end]).trim().toLowerAscii()
+        if !media.equals("multipart/form-data") { return Result.Err(problem(415, "expected multipart/form-data")) }
+        local boundary := parameter(contentType[end..contentType.len], "boundary")
+        if boundary.isNone() { return Result.Err(problem(400, "no boundary")) }
+        local value := boundary.unwrap()
+        if value.length() == 0 || value.length() > MAX_BOUNDARY { return Result.Err(problem(400, "a boundary of 1 to 70 bytes")) }
+        return Result.Ok(Multipart(source, value.asStr()))
+    }
+
+    fn broken(self) -> Problem { return problem(400, "the multipart body is broken") }
+
+    /// Receives more; false when the source has no more.
+    fn more(self) -> Result<bool, Problem> {
+        if self.ended { return Result.Ok(false) }
+        if self.at >= PIECE {
+            self.buffer = self.buffer.slice(self.at, self.buffer.length() - self.at)
+            self.at = 0
+        }
+        local got := self.source.take(&self.buffer, PIECE)?
+        if got == 0 { self.ended = true }
+        return Result.Ok(got > 0)
+    }
+
+    /// Where the delimiter starts, from `at` on.
+    fn delimiterAt(self) -> Option<usize> {
+        local data := self.buffer.asStr()
+        local mark := self.delimiter.asStr()
+        local i := self.at
+        while i + mark.len <= data.len {
+            if data[i] == b'\r' && data[i..i + mark.len] == mark { return Option.Some(i) }
+            i++
+        }
+        return Option.None
+    }
+
+    /// Appends at least one and at most `max` bytes of the current part: the count, 0 at its end.
+    fn read(self, out: *String, max: usize) -> Result<usize, Problem> {
+        if !self.inPart || max == 0 { return Result.Ok(0) }
+        while true {
+            local found := self.delimiterAt()
+            local stop: usize = 0
+            if found.isSome() {
+                stop = found.unwrap()
+                if stop == self.at {
+                    self.inPart = false
+                    return Result.Ok(0)
+                }
+            } else if self.buffer.length() - self.at >= self.delimiter.length() {
+                stop = self.buffer.length() - self.delimiter.length() + 1       // the rest may be the start of a delimiter
+            } else {
+                stop = self.at
+            }
+            if stop > self.at {
+                local n := stop - self.at < max ? stop - self.at : max
+                out.append(self.buffer.asStr()[self.at..self.at + n])
+                self.at += n
+                return Result.Ok(n)
+            }
+            if !self.more()? { return Result.Err(self.broken()) }
+        }
+        return Result.Ok(0)
+    }
+
+    /// Moves to the next part and reads its head; false after the last one. What was not read of the current part is skipped.
+    fn next(self) -> Result<bool, Problem> {
+        if self.finished { return Result.Ok(false) }
+        local skipped := String()
+        while self.inPart {
+            skipped.clear()
+            self.read(&skipped, PIECE)?
+        }
+        // the preamble, before the first delimiter, is dropped
+        while true {
+            local found := self.delimiterAt()
+            if found.isSome() {
+                self.at = found.unwrap() + self.delimiter.length()
+                break
+            }
+            if self.buffer.length() - self.at >= self.delimiter.length() {
+                self.at = self.buffer.length() - self.delimiter.length() + 1
+            }
+            if !self.more()? { return Result.Err(self.broken()) }
+        }
+        while self.buffer.length() - self.at < 2 {
+            if !self.more()? { return Result.Err(self.broken()) }
+        }
+        if self.buffer.at(self.at) == b'-' && self.buffer.at(self.at + 1) == b'-' {
+            self.finished = true
+            return Result.Ok(false)
+        }
+        self.count++
+        if self.count > self.maxParts { return Result.Err(problem(413, format("more than {} parts", self.maxParts as u64))) }
+        return self.head()
+    }
+
+    /// The rest of the delimiter line, the header fields and the empty line after them.
+    fn head(self) -> Result<bool, Problem> {
+        local scanned: usize = 0
+        while true {
+            local data := self.buffer.asStr()
+            local i := self.at + scanned
+            while i + 4 <= data.len {
+                if data[i] == b'\r' && data[i..i + 4] == "\r\n\r\n" {
+                    if i - self.at > self.maxHeader { return Result.Err(problem(413, "a part head is too large")) }
+                    self.fields(data[self.at..i + 2])?
+                    self.at = i + 4
+                    self.inPart = true
+                    return Result.Ok(true)
+                }
+                i++
+            }
+            scanned = i > self.at ? i - self.at : 0
+            if data.len - self.at > self.maxHeader { return Result.Err(problem(413, "a part head is too large")) }
+            local before := self.at
+            if !self.more()? { return Result.Err(self.broken()) }
+        }
+        return Result.Ok(false)
+    }
+
+    /// `block` is the padding of the delimiter line with its CRLF, then a CRLF ended line for each field.
+    fn fields(self, block: str) -> Result<bool, Problem> {
+        self.name = String()
+        self.filename = Option.None
+        self.contentType = String("text/plain")
+        local start: usize = 0
+        while start < block.len && (block[start] == b' ' || block[start] == b'\t') { start++ }
+        if start + 2 > block.len || block[start] != b'\r' || block[start + 1] != b'\n' { return Result.Err(self.broken()) }
+        start += 2
+        local disposed := false
+        while start < block.len {
+            local end := start
+            while end < block.len && block[end] != b'\r' { end++ }
+            local line := block[start..end]
+            local colon: usize = 0
+            while colon < line.len && line[colon] != b':' { colon++ }
+            if colon == line.len { return Result.Err(self.broken()) }
+            local field := String(line[0..colon])
+            local value := String(line[colon + 1..line.len]).trim()
+            if field.equalsIgnoreCase("content-type") {
+                self.contentType = value
+            } else if field.equalsIgnoreCase("content-disposition") {
+                if disposed { return Result.Err(self.broken()) }        // two of them would mean two things
+                disposed = true
+                local text := value.asStr()
+                local semi: usize = 0
+                while semi < text.len && text[semi] != b';' { semi++ }
+                local params := text[semi..text.len]
+                local name := parameter(params, "name")
+                if name.isNone() { return Result.Err(self.broken()) }
+                self.name = name.unwrap()
+                local filename := parameter(params, "filename")
+                if filename.isSome() {
+                    local given := filename.unwrap()
+                    self.filename = Option.Some(baseName(given.asStr()))
+                }
+            }
+            start = end + 2
+        }
+        if !disposed { return Result.Err(self.broken()) }
+        return Result.Ok(true)
+    }
+}
+
+/// The value of the parameter `name` in `; a=b; c="d;e"`. A quoted value is read as one, so `;` or `name=` inside it mean nothing.
+fn parameter(params: str, name: str) -> Option<String> {
+    local i: usize = 0
+    while i < params.len {
+        while i < params.len && (params[i] == b';' || params[i] == b' ' || params[i] == b'\t') { i++ }
+        local keyStart := i
+        while i < params.len && params[i] != b'=' && params[i] != b';' { i++ }
+        local key := String(params[keyStart..i]).trim()
+        if i >= params.len || params[i] == b';' { continue }
+        i++
+        local value := String()
+        if i < params.len && params[i] == b'"' {
+            i++
+            while i < params.len && params[i] != b'"' {
+                if params[i] == b'\\' && i + 1 < params.len && (params[i + 1] == b'"' || params[i + 1] == b'\\') { i++ }
+                value.push(params[i])
+                i++
+            }
+            if i >= params.len { return Option.None }              // the quote never closes
+            i++
+        } else {
+            local valueStart := i
+            while i < params.len && params[i] != b';' { i++ }
+            value = String(params[valueStart..i]).trim()
+        }
+        if key.equalsIgnoreCase(name) { return Option.Some(value) }
+    }
+    return Option.None
+}
+
+/// The last segment of a file name a client sent, with either slash; "" for "." and "..".
+fn baseName(filename: str) -> String {
+    local start: usize = 0
+    for i in 0..filename.len {
+        if filename[i] == b'/' || filename[i] == b'\\' { start = i + 1 }
+    }
+    local last := filename[start..filename.len]
+    return last == "." || last == ".." ? String() : String(last)
+}
+
+/// A body that is in memory already.
+class Whole {
+    data: str
+    at: usize
+}
+
+impl BodySource for Whole {
+    fn take(self, out: *String, max: usize) -> Result<usize, Problem> {
+        local n := self.data.len - self.at < max ? self.data.len - self.at : max
+        out.append(self.data[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+}
+
+/// All parts of a body that is in memory.
+export fn parts(body: str, contentType: str) -> Result<Vec<Part>, Problem> {
+    local whole := Whole()
+    whole.data = body
+    whole.at = 0
+    local source: BodySource = &whole
+    local form := Multipart.open(source, contentType)?
+    local out := Vec<Part>()
+    while form.next()? {
+        local part := Part()
+        part.name = form.name.clone()
+        part.filename = Option.None
+        switch form.filename {
+            case Option.Some(given) { part.filename = Option.Some(given.clone()) }
+            case Option.None { }
+        }
+        part.contentType = form.contentType.clone()
+        part.data = String()
+        while form.read(&part.data, PIECE)? > 0 { }
+        out.push(part)
+    }
+    return Result.Ok(out)
+}

@@ -1,0 +1,257 @@
+// What the server does against clients that are slow, silent, greedy or broken: limits, timeouts, failures and the end.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, format, threadStart, threadJoin, Thread, panic
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, BodyWriter, stream
+
+global port: u16
+global checks: *T
+global script: fn(*FiberContext, *T)
+global client: Thread
+global current: *Server
+global handled: i64 = 0
+
+fn drive(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t, run) = (&ctx, checks, script)
+    ctx.spawn(move || {
+        run(rt, t)
+        current.stop()
+    })
+    ctx.run()
+}
+
+/// Runs `server` on a port of its own while `run` talks to it, then stops it.
+fn against(t: *T, server: *Server, run: fn(*FiberContext, *T)) {
+    checks = t
+    script = run
+    current = server as usize as *Server
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.signals = false
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(drive, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+}
+
+fn dial(ctx: *FiberContext) -> TcpStream { return connectTcp(ctx, String("127.0.0.1"), port).unwrap() }
+
+/// Everything the server sends until it closes the connection.
+fn rest(c: *TcpStream) -> String {
+    local all := String()
+    c.readAll(&all)
+    return all
+}
+
+fn ask(ctx: *FiberContext, request: str) -> String {
+    local c := dial(ctx)
+    c.write(String(request))
+    return rest(&c)
+}
+
+fn app() -> Router {
+    local app := Router()
+    app.get("/", |req: *Request| "ok")
+    app.post("/", |req: *Request| format("{}", req.body().len as u64))
+    app.get("/panic", |req: *Request| -> str {
+        panic("on purpose")
+        return "never"
+    })
+    app.get("/who", |req: *Request| req.remote())
+    app.get("/panic-late", |req: *Request| stream("text/plain", move |w: *BodyWriter| {
+        w.write("half")
+        panic("on purpose")
+    }))
+    return app
+}
+
+fn greedy(ctx: *FiberContext, t: *T) {
+    local head := String("GET / HTTP/1.1\r\nHost: a\r\n")
+    head.append(&String(3000, b'x'))
+    head.append(": 1\r\n\r\n")
+    expectTrue(t, ask(ctx, head.asStr()).startsWith("HTTP/1.1 431"))
+    local many := String("GET / HTTP/1.1\r\nHost: a\r\n")
+    for i in 0..30 { many.append("x: 1\r\n") }
+    many.append("\r\n")
+    expectTrue(t, ask(ctx, many.asStr()).startsWith("HTTP/1.1 431"))
+    // refused before the body is asked for
+    local large := ask(ctx, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 101\r\nExpect: 100-continue\r\n\r\n")
+    expectTrue(t, large.startsWith("HTTP/1.1 413"))
+    expectFalse(t, large.contains("100 Continue"))
+    // a body that is on its way when the refusal is sent: the answer still arrives
+    local pushed := String("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\n\r\n")
+    pushed.append(&String(200000, b'x'))
+    expectTrue(t, ask(ctx, pushed.asStr()).startsWith("HTTP/1.1 413"))
+    // chunks have no announced size: cut off where they pass the limit
+    local chunked := String("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n96\r\n")
+    chunked.append(&String(150, b'x'))
+    chunked.append("\r\n0\r\n\r\n")
+    expectTrue(t, ask(ctx, chunked.asStr()).startsWith("HTTP/1.1 413"))
+}
+
+fn headAndBodyLimits(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 1
+    server.limits.maxHead = 2048
+    server.limits.maxHeaders = 20
+    server.limits.maxBody = 100
+    against(t, server, greedy)
+}
+
+fn slowly(ctx: *FiberContext, t: *T) {
+    // nothing at all
+    local start := nowMs()
+    local silent := dial(ctx)
+    expectEqStr(t, rest(&silent).asStr(), "")
+    expectTrue(t, nowMs() - start >= 250 && nowMs() - start < 2000)
+    // a head that drips: each byte is in time, the whole is not
+    start = nowMs()
+    local drip := dial(ctx)
+    local c := &drip
+    local open := true
+    local alive := &open
+    local writer := ctx.spawn(move || {
+        c.write(String("GET / HTTP/1.1\r\nHost: a\r\nX: "))
+        while *alive {
+            ctx.sleepFor(50)
+            if c.write(String("y")).isErr() { return }
+        }
+    })
+    local got := String()
+    c.readAll(&got)
+    open = false
+    writer.join()
+    expectEqStr(t, got.asStr(), "")
+    expectTrue(t, nowMs() - start < 2000)
+    // a body that stops
+    local late := ask(ctx, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc")
+    expectTrue(t, late.startsWith("HTTP/1.1 408"))
+    // a connection that is kept and then left alone
+    local kept := dial(ctx)
+    kept.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+    start = nowMs()
+    expectTrue(t, rest(&kept).endsWith("\r\n\r\nok"))
+    expectTrue(t, nowMs() - start < 2000)
+}
+
+fn timeouts(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 1
+    server.limits.idleTimeoutMs = 300
+    server.limits.headerTimeoutMs = 300
+    server.limits.bodyTimeoutMs = 300
+    against(t, server, slowly)
+}
+
+fn failures(ctx: *FiberContext, t: *T) {
+    local both := dial(ctx)
+    both.write(String("GET /panic HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+    local two := rest(&both)
+    expectTrue(t, two.startsWith("HTTP/1.1 500"))
+    expectFalse(t, two.contains("purpose"))
+    expectTrue(t, two.contains("HTTP/1.1 200 OK"))
+    expectTrue(t, two.endsWith("\r\n\r\nok"))
+    // a panic in the middle of a stream: the body is not ended as if it were whole
+    local half := ask(ctx, "GET /panic-late HTTP/1.1\r\nHost: a\r\n\r\n")
+    expectTrue(t, half.contains("half"))
+    expectFalse(t, half.contains("\r\n0\r\n\r\n"))
+    local who := ask(ctx, "GET /who HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 10.9.8.7\r\nConnection: close\r\n\r\n")
+    expectTrue(t, who.endsWith("\r\n\r\n127.0.0.1"))
+    expectTrue(t, ask(ctx, "nonsense\r\n\r\n").startsWith("HTTP/1.1 400"))
+}
+
+fn panics(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 2
+    against(t, server, failures)
+}
+
+fn queued(ctx: *FiberContext, t: *T) {
+    local first := dial(ctx)
+    first.write(String("GET / HTTP/1.1\r\nHost: a\r\n\r\n"))
+    ctx.sleepFor(100)
+    local c := &first
+    ctx.spawn(move || {
+        ctx.sleepFor(300)
+        c.close()
+    })
+    local start := nowMs()
+    expectTrue(t, ask(ctx, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").endsWith("\r\n\r\nok"))
+    expectTrue(t, nowMs() - start >= 250)             // it waited for the room of the first
+}
+
+fn connections(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 1
+    server.limits.maxConnections = 1
+    against(t, server, queued)
+}
+
+fn unread(ctx: *FiberContext, t: *T) {
+    local lazy := dial(ctx)
+    lazy.write(String("GET /big HTTP/1.1\r\nHost: a\r\n\r\n"))
+    ctx.sleepFor(800)                                 // the client does not read: the server gives up
+    local start := nowMs()
+    local got := rest(&lazy)
+    expectTrue(t, got.length() < 33554432)
+    expectTrue(t, nowMs() - start < 3000)
+}
+
+fn slowReader(t: *T) {
+    local routes := app()
+    routes.get("/big", |req: *Request| String(33554432, b'x'))
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 1
+    server.limits.writeTimeoutMs = 200
+    against(t, server, unread)
+}
+
+global stuckStart: i64 = 0
+
+fn stuck(ctx: *FiberContext, t: *T) {
+    local c := dial(ctx)
+    c.write(String("GET /forever HTTP/1.1\r\nHost: a\r\n\r\n"))
+    ctx.sleepFor(100)
+    stuckStart = nowMs()
+}
+
+/// A request that does not end holds `stop` for `graceMs`, not longer.
+fn deadline(t: *T) {
+    local routes := app()
+    routes.get("/forever", |req: *Request| -> str {
+        req.fiber().sleepFor(60000)
+        return "never"
+    })
+    local server := new Server(&routes)
+    defer delete server
+    server.threads = 1
+    server.graceMs = 300
+    against(t, server, stuck)
+    local took := nowMs() - stuckStart
+    expectTrue(t, took >= 250 && took < 3000)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "head, header count and body limits", headAndBodyLimits)
+    test(&s, "silent, dripping and idle clients", timeouts)
+    test(&s, "panics, pipelining and the client address", panics)
+    test(&s, "more clients than connections", connections)
+    test(&s, "a client that does not read", slowReader)
+    test(&s, "stop has a deadline", deadline)
+    return suiteRun(&s)
+}

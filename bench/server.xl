@@ -1,0 +1,14 @@
+// The server the load generator measures: one thread, one route with a parameter.
+//     xl build -O3 bench/server.xl -o /tmp/bench-server && /tmp/bench-server
+from "std/str/fmtspec" import format
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server
+
+@entry fn main() -> i32 {
+    local app := Router()
+    app.get("/hello/:name", |req: *Request| format("hello {}\n", req.param("name")))
+    local server := Server(&app)
+    server.host = "127.0.0.1"
+    server.port = 18089
+    server.threads = 1
+    return server.run()
+}

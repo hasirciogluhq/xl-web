@@ -6,7 +6,8 @@
 // regular files are sent. A file is read in chunks while it is sent, on another thread, so its size does not matter. The ETag is made
 // of the size and the modification time, not of the content. Conditional requests (If-None-Match, If-Modified-Since), HEAD and one
 // Range (RFC 9110 sections 13 and 14) are answered.
-from "std" import String, format
+from "std/str/string" import String
+from "std/str/fmtspec" import format
 from "std/io" import FileStat, fsStat, fsReadAllString, fsOpenRead, fsRead, fsClose
 from "std/str/str" import view
 from "github.com/hasirciogluhq/xl-fiber/blocking" import blocking
@@ -140,7 +141,7 @@ fn pump(ctx: *FiberContext, file: *String, start: i64, length: i64, w: *BodyWrit
     local fd: i32 = -1
     blocking(ctx, || { fd = fsOpenRead(file.cstr()) })
     if fd < 0 {
-        w.c.broken = true
+        w.abort()
         return
     }
     local buf := String()
@@ -164,7 +165,7 @@ fn pump(ctx: *FiberContext, file: *String, start: i64, length: i64, w: *BodyWrit
         }
     }
     fsClose(fd)
-    if !ok { w.c.broken = true }
+    if !ok { w.abort() }
 }
 
 /// ETag, Last-Modified and Cache-Control of a file.

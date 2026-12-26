@@ -3,12 +3,27 @@
 //     local id := req.int("id")?                       // 400 when it is no number
 //     local page := req.query("page")                  // Option<String>
 //     local user := req.json<NewUser>()?               // 415, 400 or 422 with what is wrong
-from "std" import String, Vec, Option, Context, jsonValid, format, trim, split, base64Decode
-from "std/collections/result" import Result
+//
+// What belongs to one request lives here and never in a thread local: the fibers of a thread share those.
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import Method, HttpError
+from "std/str/string" import String, trim, split
+from "std/str/fmtspec" import format
 from "std/str/num" import toI64
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/encoding/base64" import base64Decode
+from "std/encoding/jsonfull" import jsonValid
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
-from "json" import Json, decode
+from "github.com/hasirciogluhq/xl-fiber" import ERR_TIMED_OUT
+from "exchange" import Exchange
+from "target" import rawPath, rawQuery, isEncoded, decode, lookup
+from "json" import Json, decode as decodeJson
 from "response" import Held, hold, release, Problem, problem
+from "multipart" import BodySource, Multipart, Part, parts
+
+define PIECE = 65536
 
 /// A value middleware left for the handlers.
 class Note {
@@ -23,45 +38,97 @@ class Note {
 }
 
 export class Request {
-    c: *Context              // the exchange in std/http, for what is not here
+    head: *http.Request      // the method, target and headers as they came
+    io: Exchange
     ctx: *FiberContext       // see `fiber`
+    peer: str                // the address of the other end of the connection; "" without one
     route: str               // the pattern that matched, such as "/users/:id"; "" when none did
     names: *Vec<String>      // of the parameters of the route
-    values: Vec<str>
+    values: Vec<str>         // raw from the router until `decodeValues`
+    owned: Vec<String>       // the values that had to be decoded
     notes: Vec<*Note>
+    cleanPath: String        // the path when it had to be decoded
+    encoded: bool
+    data: String             // the body, once loaded
+    loaded: bool
+    taken: usize             // of `data`, handed out by `read`
+    limit: u64               // bytes the body may have
+    received: u64            // bytes of it read from the connection
 
-    fn init(self, c: *Context, ctx: *FiberContext) {
-        self.c = c
+    fn init(self, head: *http.Request, io: Exchange, ctx: *FiberContext) {
+        self.head = head
+        self.io = io
         self.ctx = ctx
+        self.peer = ""
         self.route = ""
         self.names = nil
         self.values = Vec<str>()
+        self.owned = Vec<String>()
         self.notes = Vec<*Note>()
+        local path := rawPath(head.target.asStr())
+        self.encoded = isEncoded(path)
+        self.cleanPath = self.encoded ? decode(path, false, true) : String()
+        self.data = String()
+        self.loaded = false
+        self.taken = 0
+        self.limit = 1048576
+        self.received = 0
     }
 
     fn drop(self) {
         for n in self.notes { delete *n }
     }
 
-    fn method(self) -> str { return self.c.method }
-    /// The path, percent-decoded, without the query.
-    fn path(self) -> str { return self.c.path }
-    fn body(self) -> str { return self.c.body }
+    fn method(self) -> str {
+        switch self.head.method {
+            case Method.Get { return "GET" }
+            case Method.Head { return "HEAD" }
+            case Method.Post { return "POST" }
+            case Method.Put { return "PUT" }
+            case Method.Delete { return "DELETE" }
+            case Method.Connect { return "CONNECT" }
+            case Method.Options { return "OPTIONS" }
+            case Method.Trace { return "TRACE" }
+            case Method.Patch { return "PATCH" }
+            case Method.Other(name) { return name.asStr() }
+        }
+    }
+
+    /// The path, percent-decoded once, without the query. An encoded slash stays `%2F`, so it never separates segments.
+    fn path(self) -> str { return self.encoded ? self.cleanPath.asStr() : rawPath(self.head.target.asStr()) }
+
     /// The value of a header, "" when it is not there.
-    fn header(self, name: str) -> str { return self.c.GetHeader(name) }
-    /// The address of the client, or of the proxy in between.
-    fn remote(self) -> String { return self.c.ClientIP() }
+    fn header(self, name: str) -> str {
+        for field in self.head.headers.items {
+            if field.name.equalsIgnoreCase(name) { return field.value.asStr() }
+        }
+        return ""
+    }
+
+    /// The address of the other end of the connection: of the client, or of the proxy in between. `X-Forwarded-For` is what the
+    /// client says and is not used.
+    fn remote(self) -> String { return String(self.peer) }
 
     /// The FiberContext this runs on, to sleep, connect or spawn with. Nil in a test that calls the router without a server.
     fn fiber(self) -> *FiberContext { return self.ctx }
 
-    /// The part of the path that `:name` or `*name` of the route matched; "" for another name.
+    /// The part of the path that `:name` or `*name` of the route matched, decoded; "" for another name.
     fn param(self, name: str) -> str {
         if self.names == nil { return "" }
         for n, i in *self.names {
             if n.equals(name) { return *self.values.get(i) }
         }
         return ""
+    }
+
+    /// Decodes what the router matched. A view into `owned` stays valid when `owned` grows: it points into the String's buffer.
+    fn decodeValues(self) {
+        for i in 0..self.values.length() {
+            local raw := *self.values.get(i)
+            if !isEncoded(raw) { continue }
+            self.owned.push(decode(raw, false, false))
+            self.values.set(i, self.owned.get(self.owned.length() - 1).asStr())
+        }
     }
 
     /// `param` as a whole number, or a 400.
@@ -73,7 +140,7 @@ export class Request {
     }
 
     /// A parameter of the query string, decoded.
-    fn query(self, name: str) -> Option<String> { return find(self.c, self.c.rawQuery, name) }
+    fn query(self, name: str) -> Option<String> { return lookup(rawQuery(self.head.target.asStr()), name) }
 
     /// A number of the query string: `fallback` when it is not there, a 400 when it is no number.
     fn queryInt(self, name: str, fallback: i64) -> Result<i64, Problem> {
@@ -85,13 +152,81 @@ export class Request {
         return Result.Err(problem(400, format("{} must be a whole number", name)))
     }
 
-    /// A field of an HTML form, sent URL-encoded or as multipart. Uploaded files: `c.FormFile` and `c.FormFileName`.
-    fn form(self, name: str) -> Option<String> {
-        if self.mediaType().equals("multipart/form-data") {
-            local v := self.c.FormValue(name)
-            return v.len > 0 ? Option.Some(String(v)) : Option.None
+    // ---- the body ------------------------------------------------------------------------------
+
+    /// Takes the whole body in: 413 when it is over the limit of the route, 408 when it came too slowly, 400 when it is broken.
+    /// The server does it before the middleware, except for the routes of `Router.streamed`.
+    fn load(self) -> Result<bool, Problem> {
+        if self.loaded { return Result.Ok(true) }
+        if self.received > 0 { return Result.Err(problem(500, "the body was already read in pieces")) }
+        local declared := self.io.declared().unwrapOr(0)
+        if declared > self.limit { return Result.Err(self.tooLarge()) }
+        if declared > 0 { self.data.reserve(declared as usize + 1) }
+        while true {
+            local got := self.io.read(&self.data, PIECE)
+            if got.isErr() { return Result.Err(unreadable(got.unwrapErr())) }
+            local n := got.unwrap()
+            if n == 0 { break }
+            if self.data.length() as u64 > self.limit { return Result.Err(self.tooLarge()) }
         }
-        return find(self.c, self.c.body, name)
+        self.loaded = true
+        return Result.Ok(true)
+    }
+
+    /// The whole body. "" for a route of `Router.streamed` until `load` was called.
+    fn body(self) -> str { return self.data.asStr() }
+
+    /// Appends at least one and at most `max` bytes of the body to `out`: the count, 0 at its end. It waits for the client.
+    fn read(self, out: *String, max: usize) -> Result<usize, Problem> {
+        if self.loaded {
+            local left := self.data.length() - self.taken
+            local n := left < max ? left : max
+            out.append(self.data.asStr()[self.taken..self.taken + n])
+            self.taken += n
+            return Result.Ok(n)
+        }
+        local got := self.io.read(out, max)
+        if got.isErr() { return Result.Err(unreadable(got.unwrapErr())) }
+        local n := got.unwrap()
+        self.received += n as u64
+        if self.received > self.limit { return Result.Err(self.tooLarge()) }
+        return Result.Ok(n)
+    }
+
+    /// Puts another body in the place of the one received, as a middleware that unpacks it does.
+    fn replaceBody(self, body: String) {
+        self.data = body
+        self.loaded = true
+        self.taken = 0
+    }
+
+    fn tooLarge(self) -> Problem { return problem(413, format("the body may have {} bytes", self.limit)) }
+
+    // ---- what the headers and the body say -----------------------------------------------------
+
+    /// A field of an HTML form, sent URL-encoded or as multipart. Uploaded files: `file`.
+    fn form(self, name: str) -> Option<String> {
+        if self.load().isErr() { return Option.None }
+        if !self.mediaType().equals("multipart/form-data") { return lookup(self.body(), name) }
+        local got := parts(self.body(), self.header("Content-Type"))
+        if got.isErr() { return Option.None }
+        local all := got.unwrap()
+        for p in all {
+            if p.filename.isNone() && p.name.equals(name) { return Option.Some(p.data.clone()) }
+        }
+        return Option.None
+    }
+
+    /// The parts of a `multipart/form-data` body: 400 when it is broken, 413 over the limits, 415 for another media type.
+    fn parts(self) -> Result<Vec<Part>, Problem> {
+        self.load()?
+        return parts(self.body(), self.header("Content-Type"))
+    }
+
+    /// The same as a stream, part by part, without keeping the body: for a route of `Router.streamed`.
+    fn multipart(self) -> Result<Multipart, Problem> {
+        local source: BodySource = self
+        return Multipart.open(source, self.header("Content-Type"))
     }
 
     fn cookie(self, name: str) -> Option<String> {
@@ -136,7 +271,8 @@ export class Request {
         if !media.equals("application/json") && !media.endsWith("+json") {
             return Result.Err(problem(415, "expected Content-Type: application/json"))
         }
-        local got := decode<T>(self.body())
+        self.load()?
+        local got := decodeJson<T>(self.body())
         if got.isOk() { return Result.Ok(got.unwrap()) }
         local body := String(self.body())
         return Result.Err(problem(jsonValid(&body) ? 422 : 400, got.unwrapErr()))
@@ -162,20 +298,25 @@ export class Request {
     }
 }
 
+impl BodySource for Request {
+    fn take(self, out: *String, max: usize) -> Result<usize, Problem> { return self.read(out, max) }
+}
+
+/// The answer for a body that could not be read.
+fn unreadable(error: http.HttpError) -> Problem {
+    switch error {
+        case HttpError.BodyTooLarge { return problem(413, "the body is too large") }
+        case HttpError.Io(code) {
+            if code == ERR_TIMED_OUT { return problem(408, "the body came too slowly") }
+            return problem(400, "the body did not arrive")
+        }
+        default { return problem(400, "the body cannot be read") }
+    }
+}
+
 /// What follows `scheme` (lower case, with its space) in the header value `h`.
 fn credentials(h: str, scheme: str) -> Option<String> {
     local whole := String(h)
     if !whole.toLowerAscii().startsWith(scheme) { return Option.None }
     return Option.Some(whole.slice(scheme.len, whole.length() - scheme.len).trim())
-}
-
-/// The pair `name` of "a=1&b=2", decoded.
-fn find(c: *Context, pairs: str, name: str) -> Option<String> {
-    local (query, body) = (c.rawQuery, c.body)
-    c.rawQuery = pairs
-    local got := c.DefaultQuery(name, "\0")
-    local missing := got.len == 1 && got[0] == 0
-    local out := String(got)
-    c.rawQuery = query
-    return missing ? Option.None : Option.Some(out)
 }

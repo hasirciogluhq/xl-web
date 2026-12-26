@@ -1,9 +1,13 @@
-// xl-web: a web framework for xlang on xl-fiber: router, middleware, typed JSON and a server on every CPU.
+// xl-web: routes, middleware and typed JSON on a multi-core HTTP server with TLS and protocol upgrades.
 export * from "version"
 export * from "json"
 export * from "request"
 export * from "response"
 export * from "router"
 export * from "middleware"
+export * from "compression"
 export * from "files"
+export * from "multipart"
+export * from "tunnel"
+export * from "server/limits"
 export * from "server"

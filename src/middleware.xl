@@ -1,14 +1,16 @@
 // Middleware for `Router.use`: functions (`app.use(logger)`) and objects with settings (`app.use(Timeout(5000))`). The usual order, from the
 // outside in: requestId, logger, recover, Cors, RateLimit, Timeout, compress, Decompress.
-from "std" import String, HashMap, Mutex, mutexLock, mutexUnlock, format, split, println, eprintln, gzip, gunzip, nanoid
-from "std/compress" import CompressError
+from "std/str/string" import String, split
+from "std/str/fmtspec" import format
+from "std/collections/hashmap" import HashMap
+from "std/thread/sync" import Mutex, mutexLock, mutexUnlock
+from "std/io/io" import println, eprintln
+from "std/random/ids" import nanoid
 from "std/sys" import sysClockNanos
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext        // not named here, but xlc rc.19 needs it for the generic call
 from "request" import Request
 from "response" import Response, problem, respond, empty
 from "router" import Next
-
-define UNPACKED = "xl-web.unpacked"        // the note that keeps the body `Decompress` made
 
 /// Prints a line per request: `GET /users/7 200 1.250 ms`, and the id that `requestId` gave it.
 export fn logger(req: *Request, next: *Next) -> Response {
@@ -62,34 +64,6 @@ export fn secureHeaders(req: *Request, next: *Next) -> Response {
     r.headers.set("X-Frame-Options", "SAMEORIGIN")
     r.headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
     return r
-}
-
-/// Sends text bodies of 1 KiB and more as gzip to clients that take it.
-export fn compress(req: *Request, next: *Next) -> Response {
-    local r := next.run(req)
-    if r.body.length() < 1024 || r.status == 206 || r.headers.has("Content-Encoding") { return r }
-    local media := r.headers.get("Content-Type")
-    if !media.startsWith("text/") && !media.contains("json") && !media.contains("xml") && !media.contains("javascript") { return r }
-    r.headers.add("Vary", "Accept-Encoding")
-    if !accepts(req.header("Accept-Encoding"), "gzip") { return r }
-    r.body = gzip(&r.body, 6)
-    r.headers.set("Content-Encoding", "gzip")
-    // the bytes differ from those the tag was made of (RFC 9110 section 8.8.1)
-    local tag := r.headers.get("ETag")
-    if tag.startsWith("\"") { r.headers.set("ETag", &format("W/{}", &tag)) }
-    return r
-}
-
-/// Whether an Accept-Encoding list has `coding`, not refused with `q=0`.
-fn accepts(list: str, coding: str) -> bool {
-    for item in String(list).toLowerAscii().split(",") {
-        local parts := item.split(";")
-        if !parts.get(0).trim().equals(coding) { continue }
-        if parts.length() == 1 { return true }
-        local q := parts.get(1).trim()
-        return !(q.equals("q=0") || q.equals("q=0.0") || q.equals("q=0.00") || q.equals("q=0.000"))
-    }
-    return false
 }
 
 /// Lets pages of other sites call the API (https://fetch.spec.whatwg.org/#http-cors-protocol) and answers their preflight requests.
@@ -160,37 +134,7 @@ export class Timeout {
     }
 }
 
-/// Unpacks a body sent with `Content-Encoding: gzip`, so that what is inside sees the plain one: `app.use(Decompress(8388608))`.
-/// 413 when it unpacks to more than `max` bytes, 400 when it is damaged, and 415 for another coding.
-export class Decompress {
-    max: usize
-
-    fn init(self, max: usize) { self.max = max }
-
-    fn ()(self, req: *Request, next: *Next) -> Response {
-        local coding := String(req.header("Content-Encoding")).toLowerAscii().trim()
-        if coding.length() == 0 || coding.equals("identity") || req.body().len == 0 { return next.run(req) }
-        if req.get<String>(UNPACKED).isSome() { return next.run(req) }          // a layer outside did it
-        if !coding.equals("gzip") && !coding.equals("x-gzip") {
-            local r := respond(problem(415, "a body may be sent plain or as gzip"))
-            r.headers.set("Accept-Encoding", "gzip")                            // RFC 9110 section 15.5.16
-            return r
-        }
-        local packed := String(req.body())
-        local got := gunzip(&packed, self.max)
-        if got.isErr() {
-            if got.unwrapErr() == CompressError.Limit {
-                return respond(problem(413, format("the unpacked body may have {} bytes", self.max as u64)))
-            }
-            return respond(problem(400, "the body is not valid gzip"))
-        }
-        req.set(UNPACKED, got.unwrap())                                         // lives as long as the request
-        req.c.body = req.get<String>(UNPACKED).unwrap().asStr()
-        return next.run(req)
-    }
-}
-
-/// Answers 413 to a body of more than `max` bytes. `Server.maxBody` is the limit before any layer runs.
+/// Answers 413 to a body of more than `max` bytes. `Server.limits.maxBody` is the limit before any layer runs.
 export class BodyLimit {
     max: usize
 

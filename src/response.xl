@@ -4,9 +4,16 @@
 //     return Result.Err(problem(404, "no such user"))       // {"type":"about:blank","title":"Not Found","status":404,"detail":...}
 //
 // A Response is a plain value until the last middleware returned it: change `status`, `headers` and `body` freely before.
-from "std" import String, Headers, Context, JsonWriter, statusText, httpDate, format
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-http" import HttpError
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/option" import Option
 from "std/collections/result" import Result
-from "std/str/str" import fromC, fromParts
+from "std" import JsonWriter
+from "std/io/io" import eprintln
+from "exchange" import Exchange
+from "tunnel" import Tunnel
 from "json" import Json, encode
 
 /// A closure on the heap, called through a function that knows its type.
@@ -23,64 +30,102 @@ export fn release<F>(at: *void) { delete at as *Held<F> }
 
 export class Response {
     status: i32
-    headers: Headers
+    headers: http.Headers
     body: String
     // a body that is written while it is made; or nil
     stream: *void
     write: fn(*void, *BodyWriter)
     free: fn(*void)
-    // the exact size of a `stream` (set it when the stream writes that many bytes): sent with Content-Length, without chunks; -1 for chunks
+    // the exact size of a `stream` (set it when the stream writes that many bytes): sent with Content-Length, without chunks; -1 when
+    // it is not known
     length: i64
+    // what takes the connection over after this response; or nil
+    switched: *void
+    run: fn(*void, *Tunnel)
+    drop_: fn(*void)
 
     fn init(self, status: i32) {
         self.status = status
-        self.headers = Headers()
+        self.headers = http.Headers()
         self.body = String()
         self.stream = nil
         self.length = -1
+        self.switched = nil
     }
 
     fn drop(self) {
-        if self.stream == nil { return }
-        local free := self.free
-        free(self.stream)
+        if self.stream != nil {
+            local free := self.free
+            free(self.stream)
+        }
+        if self.switched != nil {
+            local free := self.drop_
+            free(self.switched)
+        }
+    }
+
+    /// The value of a header, "" when it is not there. A view that lives until the headers change.
+    fn header(self, name: str) -> str {
+        for field in self.headers.items {
+            if field.name.equalsIgnoreCase(name) { return field.value.asStr() }
+        }
+        return ""
     }
 
     /// Adds a cookie (RFC 6265).
-    fn cookie(self, c: *Cookie) { self.headers.add("Set-Cookie", c.toString().asStr()) }
+    fn cookie(self, c: *Cookie) {
+        local line := c.toString()
+        self.headers.add("Set-Cookie", &line)
+    }
 }
 
 /// What a streaming body writes to.
 export class BodyWriter {
-    c: *Context
-    fixed: bool                 // the body has a Content-Length: the pieces are sent as they are
+    io: Exchange
+    failed: bool
 
-    fn init(self, c: *Context) {
-        self.c = c
-        self.fixed = false
+    fn init(self, io: Exchange) {
+        self.io = io
+        self.failed = false
     }
 
     /// Sends a piece now; false when the client is gone.
     fn write(self, piece: *String) -> bool { return self.write(piece.asStr()) }
 
     fn write(self, piece: str) -> bool {
-        if self.fixed {
-            self.c.out.append(piece)
-            self.c.flush()
-        } else {
-            self.c.WriteChunk(piece)
-        }
-        return !self.c.broken
+        if self.failed { return false }
+        if self.io.write(piece).isErr() { self.failed = true }
+        return !self.failed
     }
 
-    /// Sends a server-sent event (https://html.spec.whatwg.org/multipage/server-sent-events.html); every line of `data` is a line of it.
+    /// Sends a server-sent event (https://html.spec.whatwg.org/multipage/server-sent-events.html); every line of `data` is a line
+    /// of it. A line break inside `name` is dropped.
     fn event(self, name: str, data: *String) -> bool {
         local out := String()
-        if name.len > 0 { out.append(format("event: {}\n", name)) }
-        for line in data.split("\n") { out.append(format("data: {}\n", line)) }
+        if name.len > 0 {
+            out.append("event: ")
+            appendField(&out, name)
+            out.append("\n")
+        }
+        local text := data.asStr()
+        local start: usize = 0
+        local i: usize = 0
+        while i <= text.len {
+            if i == text.len || text[i] == b'\n' || text[i] == b'\r' {
+                out.append("data: ")
+                out.append(text[start..i])
+                out.append("\n")
+                if i + 1 < text.len && text[i] == b'\r' && text[i + 1] == b'\n' { i++ }
+                start = i + 1
+            }
+            i++
+        }
         out.append("\n")
         return self.write(&out)
     }
+
+    /// Gives up the body: the client sees that it is not complete.
+    fn abort(self) { self.failed = true }
 }
 
 export class Cookie {
@@ -93,7 +138,8 @@ export class Cookie {
     secure: bool
     sameSite: str           // "Lax", "Strict" or "None"
 
-    /// A cookie for the whole site that scripts cannot read and that only travels over HTTPS.
+    /// A cookie for the whole site that scripts cannot read and that only travels over HTTPS. A `;` in the value would start an
+    /// attribute of its own, so encode a value that may hold one.
     fn init(self, name: str, value: str) {
         self.name = String(name)
         self.value = String(value)
@@ -106,14 +152,34 @@ export class Cookie {
     }
 
     fn toString(self) -> String {
-        local out := format("{}={}", &self.name, &self.value)
-        if self.path.length() > 0 { out.append(format("; Path={}", &self.path)) }
-        if self.domain.length() > 0 { out.append(format("; Domain={}", &self.domain)) }
-        if self.maxAge >= 0 { out.append(format("; Max-Age={}", self.maxAge)) }
+        local out := String()
+        appendAttribute(&out, self.name.asStr())
+        out.append("=")
+        appendAttribute(&out, self.value.asStr())
+        if self.path.length() > 0 {
+            out.append("; Path=")
+            appendAttribute(&out, self.path.asStr())
+        }
+        if self.domain.length() > 0 {
+            out.append("; Domain=")
+            appendAttribute(&out, self.domain.asStr())
+        }
+        if self.maxAge >= 0 { out.append(format("; Max-Age={}", self.maxAge).asStr()) }
         if self.httpOnly { out.append("; HttpOnly") }
         if self.secure { out.append("; Secure") }
-        if self.sameSite.len > 0 { out.append(format("; SameSite={}", self.sameSite)) }
+        if self.sameSite.len > 0 {
+            out.append("; SameSite=")
+            out.append(self.sameSite)
+        }
         return out
+    }
+}
+
+/// `text` without `;` and the bytes that end a header line: what cannot start another attribute or another cookie.
+fn appendAttribute(out: *String, text: str) {
+    for i in 0..text.len {
+        local c := text[i]
+        if c != b';' && c != b'\r' && c != b'\n' && c != 0 { out.push(c) }
     }
 }
 
@@ -155,14 +221,15 @@ export fn json<T: Json>(v: *T) -> Response { return bytes(200, "application/json
 /// No body: `empty(204)`.
 export fn empty(status: i32) -> Response { return Response(status) }
 
-/// Sends the client to `location`: 303 after a form, 302, 307 (same method again), 301 or 308 (for good).
+/// Sends the client to `location`: 303 after a form, 302, 307 (same method again), 301 or 308 (for good). A `location` made of
+/// what a client sent can point to another site: check it.
 export fn redirect(location: str, status: i32) -> Response {
     local r := Response(status)
     r.headers.set("Location", location)
     return r
 }
 
-/// A body that `write(w: *BodyWriter)` sends piece by piece, on the fiber of the connection, after every middleware has returned.
+/// A body that `write(w: *BodyWriter)` sends piece by piece, on the fiber of the request, after every middleware has returned.
 /// `write` outlives the handler: make it with `move ||`.
 export fn stream<F>(contentType: str, write: F) -> Response {
     local r := Response(200)
@@ -180,9 +247,25 @@ export fn events<F>(write: F) -> Response {
     return r
 }
 
+/// A 101 that hands the connection to `run(t: *Tunnel)` as `protocol`. The server answers 426 to a request that did not ask for
+/// an upgrade. `run` outlives the handler: make it with `move ||`.
+export fn switchProtocols<F>(protocol: str, run: F) -> Response {
+    local r := Response(101)
+    r.headers.set("Upgrade", protocol)
+    r.switched = hold(run)
+    r.run = runHeld<F>
+    r.drop_ = release<F>
+    return r
+}
+
 fn writeHeld<F>(at: *void, w: *BodyWriter) {
     local f := at as *F                 // the only field of a Held
     (*f)(w)
+}
+
+fn runHeld<F>(at: *void, t: *Tunnel) {
+    local f := at as *F
+    (*f)(t)
 }
 
 // ---- what a handler may return -------------------------------------------------------------------
@@ -222,72 +305,91 @@ export fn respond(r: Result<String, Problem>) -> Response {
     }
 }
 
-// ---- sending -------------------------------------------------------------------------------------
-
 export fn reason(status: i32) -> str {
-    if status == 100 { return "Continue" }
-    if status == 418 { return "I'm a teapot" }
-    if status == 416 { return "Range Not Satisfiable" }
-    if status == 451 { return "Unavailable For Legal Reasons" }
-    return fromC(statusText(status))
+    if status < 0 || status > 999 { return "" }
+    return http.reasonPhrase(status as u16)
 }
 
-/// `value` without the bytes that would end a header line and start another (response splitting).
-fn headerText(out: *String, value: *String) {
-    for i in 0..value.length() {
-        local c := value.at(i)
+// ---- sending -------------------------------------------------------------------------------------
+
+/// Appends `value` without the bytes that would end a header line and start another (response splitting).
+fn appendField(out: *String, value: str) {
+    for i in 0..value.len {
+        local c := value[i]
         if c != b'\r' && c != b'\n' && c != 0 { out.push(c) }
     }
 }
 
-/// Writes `r` to the connection of `c`: the whole answer of one exchange.
-export fn send(r: *Response, c: *Context) {
-    if c.responded { return }
-    local bare := r.status == 204 || r.status == 304 || r.status < 200           // these have no body and no length (RFC 9110 section 8.6)
-    c.out.append(format("HTTP/1.1 {} {}\r\nDate: ", r.status, reason(r.status)))
-    local date: [u8; 40] = [0; 40]
-    c.out.append(fromParts(&date[0], httpDate(&date[0])))
-    c.out.append("\r\n")
-    for h in r.headers.items {
-        if h.name.equalsIgnoreCase("content-length") || h.name.equalsIgnoreCase("connection") || h.name.equalsIgnoreCase("transfer-encoding") { continue }
-        headerText(&c.out, &h.name)
-        c.out.append(": ")
-        headerText(&c.out, &h.value)
-        c.out.append("\r\n")
+fn isDirty(value: str) -> bool {
+    for i in 0..value.len {
+        local c := value[i]
+        if c == b'\r' || c == b'\n' || c == 0 { return true }
     }
-    local streaming := r.stream != nil && !bare && r.length < 0
-    local sized := r.stream != nil && !bare && r.length >= 0
-    if streaming {
-        c.out.append("Transfer-Encoding: chunked\r\n")
-    } else if sized {
-        c.out.append(format("Content-Length: {}\r\n", r.length as u64))
-    } else if !bare {
-        c.out.append(format("Content-Length: {}\r\n", r.body.length() as u64))
-    }
-    c.writeConnection()
-    c.responded = true
-    c.statusCode = r.status
-    if sized {
-        c.flush()
-        if !c.isHead {
-            local w := BodyWriter(c)
-            w.fixed = true
-            local write := r.write
-            write(r.stream, &w)
+    return false
+}
+
+/// The head that goes to the client. It takes the headers of `r`, without those the server decides and without line breaks.
+export fn headOf(r: *Response) -> http.Response {
+    local out := http.Response(r.status >= 100 && r.status <= 999 ? r.status as u16 : 500)
+    for field in r.headers.items {
+        if field.name.equalsIgnoreCase("content-length") || field.name.equalsIgnoreCase("connection") ||
+            field.name.equalsIgnoreCase("transfer-encoding") {
+            continue
         }
+        if isDirty(field.value.asStr()) {
+            local clean := String()
+            appendField(&clean, field.value.asStr())
+            out.headers.add(field.name.asStr(), &clean)
+        } else {
+            out.headers.add(field.name.asStr(), field.value.asStr())
+        }
+    }
+    return out
+}
+
+/// A response that the connection refuses (a name that is no token, a control byte) becomes a 500 rather than silence.
+fn refusedSend(io: Exchange, error: http.HttpError) {
+    local text := http.describe(&error)
+    switch error {
+        case HttpError.Unwritable(what) {
+            eprintln("xl-web: the response cannot be sent: {}", &text)
+            local out := http.Response(500)
+            io.respond(&out, &String())
+        }
+        default { }                 // the client is gone
+    }
+}
+
+/// Sends `r` as the answer of one exchange. `head` is whether the request was HEAD. A switch of protocols is not sent here.
+export fn send(r: *Response, io: Exchange, head: bool) {
+    local out := headOf(r)
+    local status := out.status
+    local bare := status == 204 || status == 304 || status < 200             // these have no body (RFC 9110 section 6.4.1)
+    if r.stream == nil || bare {
+        local nothing := String()
+        local sent := io.respond(&out, bare ? &nothing : &r.body)
+        if sent.isErr() { refusedSend(io, sent.unwrapErr()) }
         return
     }
-    if !streaming {
-        if !bare && !c.isHead { c.out.append(&r.body) }
-        c.flush()
+    local size := r.length >= 0 ? http.BodySize.Length(r.length as u64) : http.BodySize.Unknown
+    local started := io.start(&out, size)
+    if started.isErr() {
+        refusedSend(io, started.unwrapErr())
         return
     }
-    c.flush()
-    c.streaming = true
-    if !c.isHead {
-        local w := BodyWriter(c)
+    if !head {
+        local w := BodyWriter(io)
         local write := r.write
-        write(r.stream, &w)
+        try {
+            write(r.stream, &w)
+        } catch message {
+            eprintln("xl-web: panic while a response was written: {}", message)
+            w.failed = true
+        }
+        if w.failed {
+            io.abort()
+            return
+        }
     }
-    c.EndStream()
+    io.finish()
 }
