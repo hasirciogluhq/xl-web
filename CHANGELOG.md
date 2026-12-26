@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/hasirciogluhq/xl-web/compare/v0.7.0...v0.8.0) (2026-12-26)
+
+
+### Features
+
+* **server:** park idle HTTP/1.1 connections without a fiber ([abeb19d](https://github.com/hasirciogluhq/xl-web/commit/abeb19dce0e94b1830c107582e27fe8f0e68e421))
+
 ## [0.7.0](https://github.com/hasirciogluhq/xl-web/compare/v0.6.0...v0.7.0) (2026-12-26)
 
 
