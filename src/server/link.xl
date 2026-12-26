@@ -151,13 +151,15 @@ impl http.ByteStream for Link {
             return self.receive(into, max, self.tunnelMs)
         }
         local ms := self.allowance()
+        // between requests nothing is counted, and reading the clock is a system call on some systems
+        if self.phase == Phase.Idle {
+            local first := self.receive(into, max, ms)
+            if first.isOk() && first.unwrap() > 0 { self.expect(Phase.Head) }
+            return first
+        }
         local start := nowMs()
         local got := self.receive(into, max, ms)
-        if self.phase == Phase.Idle {
-            if got.isOk() && got.unwrap() > 0 { self.expect(Phase.Head) }
-        } else {
-            self.budget -= nowMs() - start
-        }
+        self.budget -= nowMs() - start
         return got
     }
 
