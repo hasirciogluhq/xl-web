@@ -35,7 +35,7 @@ class H1Exchange {
 
 impl Exchange for H1Exchange {
     fn read(self, out: *String, max: usize) -> Result<usize, http.HttpError> { return self.conn.read(out, max) }
-    fn declared(self) -> Option<u64> { return self.conn.reader.remaining() }
+    fn declared(self) -> Option<u64> { return self.conn.remaining() }
 
     fn respond(self, response: *http.Response, body: *String) -> Result<bool, http.HttpError> {
         self.mark(response)
@@ -68,7 +68,7 @@ export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
     conn.limits.maxBody = app.bodyCeiling(limits.maxBody)
     local control: TunnelControl = link
     while !control.stopping() {
-        link.expect(conn.wire.buffered() > 0 ? Phase.Head : Phase.Idle)
+        link.expect(conn.buffered() > 0 ? Phase.Head : Phase.Idle)
         local got := conn.readRequest()
         if got.isErr() {
             local error := got.unwrapErr()
@@ -102,7 +102,7 @@ export fn serveHttp1(app: *Router, link: *Link, ctx: *FiberContext, peer: str) {
         }
         if exchange.aborted { return }
         if !conn.isReusable() {
-            if !conn.reader.done() { link.linger() }
+            if !conn.bodyDone() { link.linger() }
             return
         }
     }

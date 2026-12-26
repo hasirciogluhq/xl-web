@@ -67,7 +67,9 @@ class H2Stream {
     /// Waits until what this stream sent before has left its queue: that is the pace of its client.
     fn drained(self) -> Result<bool, HttpError> {
         local server := self.server
-        while server.queued(self.id) > 0 || server.out.length() > QUEUE_CAP { self.pause(server.link.limits.writeTimeoutMs)? }
+        while server.conn.queued(self.id) > 0 || server.out.length() > QUEUE_CAP {
+            self.pause(server.link.limits.writeTimeoutMs)?
+        }
         return Result.Ok(true)
     }
 
@@ -206,8 +208,6 @@ export class Http2Server {
     room: Notify                // the reader may queue more
     streams: Vec<*H2Stream>     // those with a fiber
     quietUntil: i64             // when a connection without requests is closed
-    refused: u32                // streams over `maxStreams` that were reset, less those served since
-    flooded: bool               // too many of those: the connection ends
     broken: bool                // nothing can be written any more
     ending: bool                // nothing more will be queued
     stopped: bool
@@ -224,8 +224,6 @@ export class Http2Server {
         self.room = Notify(ctx)
         self.streams = Vec<*H2Stream>()
         self.quietUntil = nowMs() + link.limits.headerTimeoutMs
-        self.refused = 0
-        self.flooded = false
         self.broken = false
         self.ending = false
         self.stopped = false
@@ -240,8 +238,8 @@ export class Http2Server {
         self.conn.limits.maxStreams = limits.maxStreams
         self.conn.limits.maxHeaderList = limits.maxHead
         self.conn.limits.maxBody = self.app.bodyCeiling(limits.maxBody)
-        // every stream has room of its own, so one that is not read holds up no other
-        self.conn.limits.connectionWindow = limits.maxStreams * self.conn.limits.window
+        // shared so that a stream that is not read holds up no other
+        self.conn.limits.maxUnread = limits.maxUnread
         self.conn.limits.maxQueued = (limits.maxStreams as usize + 1) * PIECE
         local group := TaskGroup(self.ctx)
         local me := self
@@ -259,7 +257,7 @@ export class Http2Server {
     }
 
     fn read(self, requests: *TaskGroup) {
-        while !self.broken && !self.flooded && !(self.stopped && self.streams.length() == 0) {
+        while !self.broken && !(self.stopped && self.streams.length() == 0) {
             local got := self.conn.next()
             if got.isErr() {
                 local error := got.unwrapErr()
@@ -308,13 +306,8 @@ export class Http2Server {
         if taken.isNone() { return }
         // a stream the client reset leaves its handler running for a while; those count too
         if self.streams.length() as u32 >= self.conn.limits.maxStreams {
-            self.conn.reset(id, REFUSED_STREAM)
-            // xl-http does not count these: a client that goes on opening streams it drops is let go (CVE-2023-44487)
-            self.refused++
-            if self.refused > self.conn.limits.maxStreams {
-                self.flooded = true
-                self.conn.shutdown()
-            }
+            // counted by the connection, which ends after too many of them (CVE-2023-44487)
+            local ignored := self.conn.refuse(id)
             return
         }
         local head := taken.unwrap()
@@ -348,7 +341,7 @@ export class Http2Server {
             send(&response, io, req.method() == "HEAD")
         }
         // the answer may still wait for the window of the client
-        while !stream.gone() && self.queued(stream.id) > 0 {
+        while !stream.gone() && self.conn.queued(stream.id) > 0 {
             if stream.pause(self.link.limits.writeTimeoutMs).isErr() { return }
         }
     }
@@ -361,7 +354,6 @@ export class Http2Server {
             }
         }
         delete stream
-        if self.refused > 0 { self.refused-- }
         if self.streams.length() == 0 {
             self.quietUntil = nowMs() + self.link.limits.idleTimeoutMs
             if self.stopped { self.reader.cancel() }
@@ -373,13 +365,6 @@ export class Http2Server {
             if (*s).id == id { return *s }
         }
         return nil
-    }
-
-    /// Body bytes of a stream that wait for the window of the client.
-    fn queued(self, id: u32) -> usize {
-        local at := self.conn.indexOf(id)
-        if at.isNone() { return 0 }
-        return self.conn.streams.get(at.unwrap()).queued()
     }
 
     /// The writing fiber: what was queued goes out, in order. It ends the connection's sending side.
@@ -399,7 +384,7 @@ export class Http2Server {
             local ms := self.link.limits.writeTimeoutMs * (1 + (self.sending.length() / 65536) as i64)
             local sent: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
             local out := &sent
-            self.ctx.timeout(ms, || { *out = self.link.socket.transmit(&self.sending) })
+            self.ctx.timeout(ms, || { *out = self.link.socket.transmit(self.sending.asStr()) })
             self.sending.clear()
             if sent.isErr() { break }
             self.room.notifyOne()

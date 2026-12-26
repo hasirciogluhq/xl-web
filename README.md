@@ -199,6 +199,8 @@ works over HTTP/1.1 only.
 | `writeTimeoutMs`, for 64 KiB to be taken | 30 s | closed |
 | `idleTimeoutMs`, between requests | 60 s | closed |
 | `handshakeTimeoutMs`, for TLS | 10 s | closed |
+| `maxStreams`, requests of one HTTP/2 connection at once | 100 | refused; too many and the connection ends |
+| `maxUnread`, unread body bytes of one HTTP/2 connection | 4 MiB | the client has to wait |
 
 A panic in a handler is a 500, its message goes to standard error and the server goes on.
 

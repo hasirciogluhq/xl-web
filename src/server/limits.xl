@@ -12,6 +12,7 @@ export struct ServerLimits {
     idleTimeoutMs: i64          // for the next request of a connection
     handshakeTimeoutMs: i64     // for the TLS handshake
     maxStreams: u32             // requests of one HTTP/2 connection at once
+    maxUnread: usize            // body bytes of one HTTP/2 connection received and not read yet, at least 65535
 }
 
 export fn defaultLimits() -> ServerLimits {
@@ -27,5 +28,6 @@ export fn defaultLimits() -> ServerLimits {
         idleTimeoutMs: 60000,
         handshakeTimeoutMs: 10000,
         maxStreams: 100,
+        maxUnread: 4194304,
     }
 }
