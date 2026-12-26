@@ -24,7 +24,7 @@ from "github.com/hasirciogluhq/xl-web" import Router, Request, serve
 xl pkg install github.com/hasirciogluhq/xl-web
 ```
 
-It needs xlc v1.0.0-rc.19 and xl-std v1.8.0, or newer.
+It needs xlc v1.0.0-rc.19 and xl-std v1.13.0, or newer.
 
 ## Routes
 
@@ -91,6 +91,7 @@ whether it was added before or after them.
 | `requestId` | `X-Request-Id`, taken from the request or made up |
 | `secureHeaders` | Headers that tell a browser to be strict |
 | `compress` | gzip for text of 1 KiB and more |
+| `Decompress(max)` | Unpacks a gzip request body: 413 over `max` bytes, 400 when damaged, 415 for another coding |
 | `Cors(origins)` | Cross-origin requests and their preflights |
 | `Timeout(ms)` | 503 when the waits of a handler take too long |
 | `BodyLimit(max)` | 413 for a larger body |
@@ -111,7 +112,7 @@ return server.run()
 ```
 
 It has one thread for each CPU (`threads`) and one fiber for each connection. `timeoutMs` bounds each wait on a client,
-`maxConnections` the connections of a thread. `onListen` is called when connections are accepted.
+`maxConnections` the connections of a thread, `maxBody` the bytes of a request body as it is sent (1 MiB at first). `onListen` is called when connections are accepted.
 
 `stop()`, from any thread or handler, also before `run` listens and more than once, ends idle connections at once and gives requests
 under way `graceMs`; then `run` returns. Ctrl+C and `SIGTERM` do the same, and a second one ends the program at once
@@ -133,7 +134,7 @@ expectEq(t, call.send(&app).status, 201)
 
 ## Limits
 
-- A request body is at most 1 MiB, the limit of `std/http`.
+- A request body is held in memory as a whole.
 - There is no HTTPS yet: put a proxy in front.
 - WebSocket and databases are packages of their own.
 - `%2F` in a path is a `/` before routes are matched.

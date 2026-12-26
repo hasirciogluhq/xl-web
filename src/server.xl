@@ -54,6 +54,7 @@ export class Server {
     timeoutMs: i64              // for each wait on a client: the next request, more of it, room to send
     graceMs: i64                // for the requests under way after `stop`
     maxConnections: usize       // of each thread; more clients wait in the queue of the socket
+    maxBody: usize              // bytes of a request body as it is sent; a larger one is answered 413
     signals: bool               // Ctrl+C and SIGTERM call `stop`, a second one ends the program at once; false leaves them to you
     onListen: fn(*Server)       // called when connections are accepted; it prints the address unless you set it
 
@@ -69,6 +70,7 @@ export class Server {
         self.timeoutMs = 60000
         self.graceMs = 10000
         self.maxConnections = 10000
+        self.maxBody = 1048576
         self.signals = true
         self.onListen = announce
         self.posts = Vec<Post>()
@@ -132,6 +134,7 @@ export class Server {
         local http := HttpServer(ctx, self.app as *void, answer)
         http.timeoutMs = self.timeoutMs
         http.maxConnections = self.maxConnections
+        http.maxBody = self.maxBody
         local post := Post()
         post.ctx = ctx
         post.listener = &listener

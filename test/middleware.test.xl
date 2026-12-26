@@ -1,8 +1,8 @@
 // The middleware and the file handler, without a socket.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
-from "std" import String, panic, gunzip, format, Context, HttpStream
+from "std" import String, panic, gzip, gunzip, format, Context, HttpStream
 from "std/io" import fsWrite, fsRemove
-from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, RateLimit, Timeout, Files, text, html, bytes
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Response, Next, Cors, BodyLimit, Decompress, RateLimit, Timeout, Files, text, html, bytes
 from "github.com/hasirciogluhq/xl-web" import logger, recover, requestId, secureHeaders, compress
 from "github.com/hasirciogluhq/xl-web/testing" import Call, get
 
@@ -89,6 +89,35 @@ fn gzipped(t: *T) {
     local no := Call("GET", "/long")
     no.header("Accept-Encoding", "gzip;q=0")
     expectEq(t, no.send(&app).body.length() as i64, 6000)
+}
+
+fn unpacked(t: *T) {
+    local app := Router()
+    app.use(Decompress(6000))
+    app.use(Decompress(6000))                    // the second one leaves the plain body alone
+    app.post("/", |req: *Request| String(req.body()))
+    local c := Call("POST", "/")
+    c.body = String("plain")
+    expectEqStr(t, c.send(&app).body.asStr(), "plain")
+    c.header("Content-Encoding", "GZIP")
+    local r := c.send(&app)
+    expectEq(t, r.status as i64, 400)
+    local text := String("xlang ").repeat(1000)
+    c.body = gzip(&text, 6)
+    expectEqStr(t, c.send(&app).body.asStr(), text.asStr())
+    c.body.len -= 1                              // cut short
+    expectEq(t, c.send(&app).status as i64, 400)
+    text.append("!")
+    c.body = gzip(&text, 6)
+    expectEq(t, c.send(&app).status as i64, 413)
+    c.body = String()
+    expectEq(t, c.send(&app).status as i64, 200)
+    local other := Call("POST", "/")
+    other.header("Content-Encoding", "br")
+    other.body = String("x")
+    r = other.send(&app)
+    expectEq(t, r.status as i64, 415)
+    expectEqStr(t, r.headers.get("Accept-Encoding").asStr(), "gzip")
 }
 
 fn limits(t: *T) {
@@ -237,6 +266,7 @@ fn clientBound(t: *T) {
     test(&s, "recover and secureHeaders", failing)
     test(&s, "requestId and logger", ids)
     test(&s, "compress", gzipped)
+    test(&s, "Decompress unpacks gzip bodies", unpacked)
     test(&s, "BodyLimit, RateLimit and Timeout", limits)
     test(&s, "basic and bearer credentials", credentials)
     test(&s, "Files stays in its directory", files)
