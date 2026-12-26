@@ -31,6 +31,7 @@ from "router" import Router
 from "server/limits" import ServerLimits, defaultLimits
 from "server/link" import Link, Socket, Phase
 from "server/h1" import serveHttp1
+from "server/h2" import Http2Server
 
 define RETRY_MS = 10            // after an accept that failed, such as for too many open files
 
@@ -38,6 +39,7 @@ define RETRY_MS = 10            // after an accept that failed, such as for too 
 class Session {
     tcp: TcpStream
     link: *Link                 // nil until the handshake is done
+    h2: *Http2Server            // nil for HTTP/1.1
     task: Task
     previous: *Session
     next: *Session
@@ -46,6 +48,7 @@ class Session {
     fn init(self, tcp: TcpStream) {
         self.tcp = tcp
         self.link = nil
+        self.h2 = nil
         self.previous = nil
         self.next = nil
     }
@@ -129,7 +132,15 @@ class Worker {
         defer delete link
         s.link = link
         defer s.link = nil
-        // only what `protocols` lists is agreed on; HTTP/2 gets its branch here
+        // with TLS the handshake said which; without it an HTTP/2 client shows it with its first bytes
+        if protocol == "h2" || self.tls == nil && self.server.http2 && link.startsWithPreface() {
+            local h2 := new Http2Server(self.server.app, link, self.ctx, peer, &s.task)
+            defer delete h2
+            s.h2 = h2
+            defer s.h2 = nil
+            h2.serve()
+            return
+        }
         serveHttp1(self.server.app, link, self.ctx, peer)
     }
 
@@ -140,7 +151,11 @@ class Worker {
         self.room.release()                     // wakes a loop that waits for room
         local s := self.sessions
         while s != nil {
-            if s.link == nil || s.link.phase == Phase.Idle || (s.link.phase == Phase.Tunnel && s.link.reading) { s.task.cancel() }
+            if s.h2 != nil {
+                s.h2.stop()
+            } else if s.link == nil || s.link.phase == Phase.Idle || (s.link.phase == Phase.Tunnel && s.link.reading) {
+                s.task.cancel()
+            }
             s = s.next
         }
     }
@@ -171,6 +186,7 @@ export class Server {
     threads: usize              // 0: one per CPU
     graceMs: i64                // for the requests under way after `stop`
     limits: ServerLimits
+    http2: bool                 // HTTP/2 too: by ALPN "h2" with TLS, by prior knowledge without
     signals: bool               // Ctrl+C and SIGTERM call `stop`, a second one ends the program at once; false leaves them to you
     onListen: fn(*Server)       // called when connections are accepted; it prints the address unless you set it
     certificate: str            // PEM files; "" for plain TCP
@@ -189,6 +205,7 @@ export class Server {
         self.threads = 0
         self.graceMs = 10000
         self.limits = defaultLimits()
+        self.http2 = true
         self.signals = true
         self.onListen = announce
         self.certificate = ""
@@ -231,6 +248,7 @@ export class Server {
 
     fn listenSecure(self, main: *FiberContext) -> Result<TlsListener, i32> {
         local protocols := Vec<String>()
+        if self.http2 { protocols.push(String("h2")) }
         protocols.push(String("http/1.1"))
         local first := listenTls(main, String(self.host), self.port, String(self.certificate), String(self.key), protocols.clone())
         if first.isOk() { return first }

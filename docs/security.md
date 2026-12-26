@@ -13,6 +13,8 @@ published advisories of other web servers and frameworks; the reference says whi
 | Huge or endless head, too many fields, body over the limit, also in chunks | `maxHead`, `maxHeaders`, `maxBody`; 431 and 413, without `100 Continue` | `limits`: head, header count and body limits |
 | More connections than the server can hold | `maxConnections`; the rest wait in the queue of the socket | `limits`: more clients than connections |
 | A request that never ends holds the shutdown | `graceMs`, then cancelled | `limits`: stop has a deadline |
+| HTTP/2 streams opened and reset at once (rapid reset, CVE-2023-44487) | Resets are counted, those of refused streams too, and the connection ends; no more than `maxStreams` handlers | `http2`: reset and header floods; streams beside each other, resets and shutdown |
+| A big HTTP/2 header list | `maxHead` for its size, `maxHeaders` for its fields (431) | `http2`: reset and header floods |
 | A WebSocket peer that is gone | Ping after `heartbeatMs`, closed after as long again | `websocket`: upgrades and WebSocket over sockets |
 
 ## Uploads

@@ -1,0 +1,364 @@
+// HTTP/2 without TLS, by prior knowledge, with xl-http's own client: streams beside each other, resets, floods and shutdown.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr
+from "std" import String, Vec, Result, Option, format, threadStart, threadJoin, Thread
+from "std/io/io" import println
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-http" import Http2Connection, Http2Role, H2Event, Method, ByteStream, CANCEL, REFUSED_STREAM
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "github.com/hasirciogluhq/xl-web" import Router, Request, Server, BodyWriter, stream, switchProtocols, Tunnel
+
+global port: u16
+global checks: *T
+global client: Thread
+global current: *Server
+global cancelled: i64 = 0
+
+class Wire { tcp: TcpStream
+    fn init(self, tcp: TcpStream) { self.tcp = tcp }
+}
+
+impl ByteStream for Wire {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> { return self.tcp.read(into, max) }
+    fn write(self, data: str) -> Result<usize, i32> {
+        local piece := String(data)
+        return self.tcp.write(&piece)
+    }
+}
+
+/// What came back on one stream.
+class Answer {
+    id: u32
+    status: u16
+    body: String
+    done: bool
+    code: u64                   // of a reset, 0 without one
+    order: i64                  // when it was complete, counted from 1
+}
+
+class Client {
+    wire: Wire
+    conn: Http2Connection
+    answers: Vec<*Answer>
+    finished: i64
+    goAway: bool
+    closed: bool
+
+    fn init(self, tcp: TcpStream) {
+        self.wire = Wire(tcp)
+        local bytes: ByteStream = &self.wire
+        self.conn = Http2Connection(bytes, Http2Role.Client)
+        self.answers = Vec<*Answer>()
+        self.finished = 0
+        self.goAway = false
+        self.closed = false
+    }
+
+    fn drop(self) {
+        for a in self.answers { delete *a }
+    }
+
+    fn open(self, method: http.Method, path: str, body: str) -> *Answer {
+        local request := http.Request(method, path)
+        request.authority = String("example.test")
+        local answer := new Answer()
+        local opened := self.conn.request(&request, body.len == 0)
+        if opened.isErr() {
+            local error := opened.unwrapErr()
+            println("cannot open {}: {}", path, &http.describe(&error))
+        } else {
+            answer.id = opened.unwrap()
+        }
+        answer.status = 0
+        answer.body = String()
+        answer.done = false
+        answer.code = 0
+        answer.order = 0
+        if body.len > 0 { self.conn.send(answer.id, body, true) }
+        self.answers.push(answer)
+        return answer
+    }
+
+    fn get(self, path: str) -> *Answer { return self.open(Method.Get, path, "") }
+
+    fn find(self, id: u32) -> *Answer {
+        for a in self.answers {
+            if (*a).id == id { return *a }
+        }
+        return nil
+    }
+
+    /// Handles one event; `hold` is a stream whose body is left unread, so that the server cannot send more of it.
+    fn step(self, hold: u32) -> bool {
+        local got := self.conn.next()
+        if got.isErr() {
+            self.closed = true
+            return false
+        }
+        local arrived := got.unwrap()
+        if arrived.isNone() {
+            self.closed = true
+            return false
+        }
+        local event := arrived.unwrap()
+        switch event {
+            case H2Event.Response(id) {
+                local response := self.conn.takeResponse(id).unwrap()
+                self.find(id).status = response.status
+            }
+            case H2Event.Body(id) { if id != hold { self.take(id) } }
+            case H2Event.End(id) {
+                if id != hold {
+                    self.take(id)
+                    self.complete(self.find(id))
+                }
+            }
+            case H2Event.Reset(id, code) {
+                self.find(id).code = code
+                self.complete(self.find(id))
+            }
+            case H2Event.GoAway { self.goAway = true }
+            case H2Event.Request, H2Event.Informational, H2Event.Trailers { }
+        }
+        return true
+    }
+
+    fn take(self, id: u32) {
+        local answer := self.find(id)
+        while true {
+            local got := self.conn.read(id, &answer.body, 65536)
+            if got.isErr() || got.unwrap() == 0 { break }
+        }
+    }
+
+    fn complete(self, a: *Answer) {
+        self.finished++
+        a.done = true
+        a.order = self.finished
+    }
+
+    fn await(self, a: *Answer, hold: u32) {
+        while !a.done && self.step(hold) { }
+    }
+}
+
+/// On the heap: its connection holds a pointer to its `wire`.
+fn connect(ctx: *FiberContext) -> *Client {
+    return new Client(connectTcp(ctx, String("127.0.0.1"), port).unwrap())
+}
+
+fn app() -> Router {
+    local routes := Router()
+    routes.get("/", |req: *Request| format("{} {} {}", req.method(), req.header("Host"), &req.remote()))
+    routes.post("/echo", |req: *Request| String(req.body()))
+    routes.get("/big", |req: *Request| String(2097152, b'x'))
+    routes.get("/slow", |req: *Request| {
+        req.fiber().sleepFor(300)
+        return "slow"
+    })
+    routes.get("/forever", |req: *Request| {
+        if !req.fiber().sleepFor(60000) { cancelled++ }
+        return "never"
+    })
+    // ignores its cancellation, as code that computes does
+    routes.get("/stubborn", |req: *Request| {
+        local ctx := req.fiber()
+        ctx.shield(|| { ctx.sleepFor(400) })
+        return "done"
+    })
+    routes.get("/pieces",|req: *Request| stream("text/plain", |w: *BodyWriter| {
+        for i in 0..200 { w.write(&String(1000, b'p')) }
+    }))
+    routes.get("/panic-late", |req: *Request| stream("text/plain", |w: *BodyWriter| {
+        w.write("half")
+        w.abort()
+    }))
+    routes.get("/upgrade", |req: *Request| switchProtocols("x", |t: *Tunnel| { }))
+    return routes
+}
+
+fn streams(ctx: *FiberContext, t: *T) {
+    local c := connect(ctx)
+    defer delete c
+    local hello := c.get("/")
+    c.await(hello, 0)
+    expectEq(t, hello.status as i64, 200)
+    expectEqStr(t, hello.body.asStr(), "GET example.test 127.0.0.1")
+    local echo := c.open(Method.Post, "/echo", String(50000, b'e').asStr())
+    c.await(echo, 0)
+    expectEq(t, echo.body.length() as i64, 50000)
+    local head := c.open(Method.Head, "/", "")
+    c.await(head, 0)
+    expectTrue(t, head.status == 200 && head.body.length() == 0)
+    local pieces := c.get("/pieces")
+    c.await(pieces, 0)
+    expectEq(t, pieces.body.length() as i64, 200000)
+    local cut := c.get("/panic-late")
+    c.await(cut, 0)
+    expectTrue(t, cut.code != 0)
+    local refused := c.get("/upgrade")
+    c.await(refused, 0)
+    expectEq(t, refused.status as i64, 426)
+
+    // a slow handler holds up no other stream
+    local slow := c.get("/slow")
+    local fast := c.get("/")
+    c.await(slow, 0)
+    expectTrue(t, fast.done && fast.order < slow.order)
+
+    // neither does a stream that the client does not read
+    local unread := c.get("/big")
+    local beside := c.get("/")
+    local more := c.open(Method.Post, "/echo", "abc")
+    c.await(beside, unread.id)
+    c.await(more, unread.id)
+    expectTrue(t, beside.done && more.done && !unread.done)
+    c.take(unread.id)
+    c.await(unread, 0)
+    expectEq(t, unread.body.length() as i64, 2097152)
+
+    // a reset stream cancels its handler
+    local endless := c.get("/forever")
+    local after := c.get("/")
+    c.await(after, 0)
+    local before := cancelled
+    c.conn.reset(endless.id, CANCEL)
+    ctx.sleepFor(100)
+    expectEq(t, cancelled, before + 1)
+
+    // no more handlers at once than `maxStreams`, however many the client opens and drops
+    local held := Vec<*Answer>()
+    for i in 0..4 { held.push(c.get("/stubborn")) }
+    ctx.sleepFor(100)                                 // their handlers are running
+    for a in held { c.conn.reset((*a).id, CANCEL) }
+    local extra := c.get("/")
+    c.await(extra, 0)
+    expectTrue(t, extra.done && extra.status == 0 && extra.code == REFUSED_STREAM)
+    ctx.sleepFor(500)
+    local again := c.get("/")
+    c.await(again, 0)
+    expectEq(t, again.status as i64, 200)
+
+    // `stop` says GOAWAY, lets the request under way finish and closes
+    local last := c.get("/slow")
+    ctx.sleepFor(100)
+    local start := nowMs()
+    current.stop()
+    c.await(last, 0)
+    expectEqStr(t, last.body.asStr(), "slow")
+    while c.step(0) { }
+    expectTrue(t, c.goAway && c.closed)
+    expectTrue(t, nowMs() - start < 3000)
+}
+
+/// A connection that says nothing more after its preface is closed, and one that never finishes it too.
+fn idle(ctx: *FiberContext, t: *T) {
+    local start := nowMs()
+    local half := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
+    half.write(String("PRI * HTTP/2.0\r\n"))
+    local nothing := String()
+    half.readAll(&nothing)
+    expectTrue(t, nowMs() - start >= 250 && nowMs() - start < 3000)
+    local c := connect(ctx)
+    defer delete c
+    local one := c.get("/")
+    c.await(one, 0)
+    start = nowMs()
+    while c.step(0) { }
+    expectTrue(t, c.goAway)
+    expectTrue(t, nowMs() - start >= 250 && nowMs() - start < 3000)
+    current.stop()
+}
+
+global body: fn(*FiberContext, *T)
+
+fn drive(p: *void) {
+    local ctx := FiberContext()
+    local (rt, t, run) = (&ctx, checks, body)
+    ctx.spawn(move || { run(rt, t) })
+    ctx.run()
+}
+
+fn against(t: *T, server: *Server, script: fn(*FiberContext, *T)) {
+    checks = t
+    body = script
+    current = server
+    server.host = "127.0.0.1"
+    server.port = 0
+    server.threads = 1
+    server.signals = false
+    server.onListen = fn(s: *Server) {
+        port = s.port
+        client = threadStart(drive, nil)
+    }
+    expectEq(t, server.run() as i64, 0)
+    threadJoin(client)
+}
+
+/// Requests that are reset at once cost the server, not the client: the connection ends after too many (CVE-2023-44487).
+/// Too many header fields are refused.
+fn floods(ctx: *FiberContext, t: *T) {
+    local many := connect(ctx)
+    defer delete many
+    local request := http.Request(Method.Get, "/")
+    request.authority = String("example.test")
+    for i in 0..120 { request.headers.add("x-pad", "1") }
+    local answer := new Answer()
+    answer.id = many.conn.request(&request, true).unwrap()
+    answer.body = String()
+    answer.done = false
+    many.answers.push(answer)
+    many.await(answer, 0)
+    expectEq(t, answer.status as i64, 431)
+
+    local c := connect(ctx)
+    defer delete c
+    local plain := http.Request(Method.Get, "/")
+    plain.authority = String("example.test")
+    local sent: i64 = 0
+    while sent < 1000 {
+        local opened := c.conn.request(&plain, true)
+        if opened.isErr() { break }
+        local id := opened.unwrap()
+        if c.conn.reset(id, CANCEL).isErr() { break }
+        sent++
+    }
+    local start := nowMs()
+    while c.step(0) { }
+    expectTrue(t, c.closed)
+    expectTrue(t, nowMs() - start < 3000)
+    current.stop()
+}
+
+fn flooded(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    against(t, server, floods)
+}
+
+fn beside(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.limits.maxStreams = 4
+    against(t, server, streams)
+}
+
+fn timeouts(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    server.limits.idleTimeoutMs = 300
+    server.limits.headerTimeoutMs = 300
+    against(t, server, idle)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "streams beside each other, resets and shutdown", beside)
+    test(&s, "idle and unfinished connections", timeouts)
+    test(&s, "reset and header floods", flooded)
+    return suiteRun(&s)
+}

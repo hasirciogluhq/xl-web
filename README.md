@@ -160,8 +160,13 @@ return server.run()
 ```
 
 It has one thread for each CPU (`threads`) and one fiber for each connection, with keep-alive and pipelining.
-`server.useTls("cert.pem", "key.pem")` serves HTTPS (TLS 1.2 and 1.3, ALPN `http/1.1`). `onListen` is called when connections are
+`server.useTls("cert.pem", "key.pem")` serves HTTPS (TLS 1.2 and 1.3). `onListen` is called when connections are
 accepted.
+
+HTTP/2 is served beside HTTP/1.1: with TLS to a client that asks for `h2` (ALPN), without TLS to one that starts with it (prior
+knowledge); `server.http2 = false` turns it off. Each request of a connection runs on a fiber of its own, and a slow one holds up
+no other. `maxStreams` (100) bounds the requests at once on one connection; the body limits hold for each of them. WebSocket
+works over HTTP/1.1 only.
 
 `server.limits` bounds what a client may use:
 
@@ -209,7 +214,7 @@ expectEq(t, call.send(&app).status, 201)
 - Databases are packages of their own.
 - A handler or layer object must not own a `String`, `Vec` or the like, because it is copied for each request. Keep a pointer to it,
   as the closures of `examples/todos.xl` do. Adding one panics at the start of the program.
-- macOS is type-checked, not yet tested.
+- CI tests Linux and Windows; macOS is only type-checked there.
 
 ## Layout
 
@@ -231,6 +236,7 @@ expectEq(t, call.send(&app).status, 201)
 | `server/limits.xl` | `ServerLimits` |
 | `server/link.xl` | A socket with deadlines |
 | `server/h1.xl` | One HTTP/1.1 connection |
+| `server/h2.xl` | One HTTP/2 connection |
 | `testing.xl` | `Call`, `get`, `overWire` |
 
 ## License

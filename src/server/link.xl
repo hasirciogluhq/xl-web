@@ -13,6 +13,7 @@ from "limits" import ServerLimits
 define PIECE = 65536            // bytes written under one deadline
 define LINGER_MS = 1000
 define LINGER_BYTES = 262144
+define PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"       // what an HTTP/2 client starts with (RFC 9113 section 3.4)
 
 /// What a connection reads and writes: a TCP or a TLS stream, or a fake in a test.
 export interface Socket {
@@ -52,6 +53,8 @@ export class Link {
     tunnelMs: i64               // for one read of a tunnel; 0: no limit
     reading: bool               // a tunnel waits for the client; `stop` cancels it then
     out: String                 // the piece being written
+    ahead: String               // received to see which protocol it is, from `taken` on not yet read
+    taken: usize
 
     fn init(self, socket: Socket, ctx: *FiberContext, limits: *ServerLimits, closing: *bool) {
         self.socket = socket
@@ -63,6 +66,24 @@ export class Link {
         self.tunnelMs = 0
         self.reading = false
         self.out = String()
+        self.ahead = String()
+        self.taken = 0
+    }
+
+    /// Whether the client starts with the HTTP/2 preface, as one that knows the server speaks it does. What was read to see
+    /// that is read again by whoever serves the connection. False also when the client said nothing and is to be let go,
+    /// which the HTTP/1.1 loop then finds.
+    fn startsWithPreface(self) -> bool {
+        local ms := self.limits.idleTimeoutMs
+        local until: i64 = 0
+        while self.ahead.length() < PREFACE.len {
+            if PREFACE[0..self.ahead.length()] != self.ahead.asStr() { return false }
+            local got := self.receiveNow(&self.ahead, 4096, ms)
+            if got.isErr() || got.unwrap() == 0 { return false }
+            if until == 0 { until = nowMs() + self.limits.headerTimeoutMs }
+            ms = until - nowMs() > 0 ? until - nowMs() : -1
+        }
+        return self.ahead.asStr()[0..PREFACE.len] == PREFACE
     }
 
     /// Moves to another phase; the head and the body start with their whole time.
@@ -83,7 +104,20 @@ export class Link {
         }
     }
 
+    /// Bytes of the client, within `ms` (0: no limit, below 0: no time is left).
     fn receive(self, into: *String, max: usize, ms: i64) -> Result<usize, i32> {
+        if self.taken < self.ahead.length() {
+            local left := self.ahead.length() - self.taken
+            local n := left < max ? left : max
+            into.append(self.ahead.asStr()[self.taken..self.taken + n])
+            self.taken += n
+            return Result.Ok(n)
+        }
+        return self.receiveNow(into, max, ms)
+    }
+
+    /// The same from the socket, past what was read ahead.
+    fn receiveNow(self, into: *String, max: usize, ms: i64) -> Result<usize, i32> {
         if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
         if ms == 0 || self.ctx == nil { return self.socket.receive(into, max) }        // no context: a test
         local got: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)

@@ -6,7 +6,6 @@ from "github.com/hasirciogluhq/xl-xls" import trustSetBundle
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-fiber/net" import TlsStream, connectTcp, connectTls
 from "github.com/hasirciogluhq/xl-web" import Router, Request, Server
-
 global port: u16
 global checks: *T
 global client: Thread
@@ -32,6 +31,32 @@ fn talk(c: *TlsStream, request: str) -> String {
     return all
 }
 
+/// Sends `GET /` as HTTP/2, without reading a single answer frame by hand: the raw bytes of the client's preface, SETTINGS and
+/// HEADERS, then what the server sends until it closes.
+fn getOverHttp2(tls: *TlsStream) -> String {
+    local out := String("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    frame(&out, 4, 0, 0, "")
+    // HEADERS with END_STREAM and END_HEADERS: :method GET, :scheme https, :path / from the static table, :authority literal
+    frame(&out, 1, 5, 1, "\x82\x87\x84\x01\x09localhost")
+    // GOAWAY: the client opens no more streams, so the server closes after its answer
+    frame(&out, 7, 0, 0, "\x00\x00\x00\x00\x00\x00\x00\x00")
+    tls.write(&out)
+    local all := String()
+    local piece := String()
+    while !all.contains("secret 127.0.0.1") {
+        piece.clear()
+        local got := tls.read(&piece, 4096)
+        if got.isErr() || got.unwrap() == 0 { break }
+        all.append(&piece)
+    }
+    return all
+}
+
+fn frame(out: *String, kind: u8, flags: u8, stream: u8, payload: str) {
+    for byte in [0 as u8, 0, payload.len as u8, kind, flags, 0, 0, 0, stream] { out.push(*byte) }
+    out.append(payload)
+}
+
 fn requests(ctx: *FiberContext, t: *T) {
     // a client that never speaks holds up nobody, and is let go after the deadline
     local start := nowMs()
@@ -54,6 +79,15 @@ fn requests(ctx: *FiberContext, t: *T) {
     local both := connectTls(ctx, String("localhost"), port).unwrap()
     local two := talk(&both, "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     expectTrue(t, two.length() > answer.length() && two.endsWith("secret 127.0.0.1"))
+
+    // a client that offers h2 gets HTTP/2
+    local prefers := Vec<String>()
+    prefers.push(String("h2"))
+    prefers.push(String("http/1.1"))
+    local secure := connectTls(ctx, String("localhost"), port, prefers).unwrap()
+    expectEqStr(t, secure.protocol().asStr(), "h2")
+    expectTrue(t, getOverHttp2(&secure).contains("secret 127.0.0.1"))
+    secure.close()
 
     // plain HTTP on the TLS port gets no page
     local plain := connectTcp(ctx, String("127.0.0.1"), port).unwrap()
