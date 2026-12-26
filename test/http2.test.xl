@@ -251,6 +251,27 @@ fn streams(ctx: *FiberContext, t: *T) {
     expectTrue(t, nowMs() - start < 3000)
 }
 
+/// A connection with no request under way is told that the server stops, before it is closed.
+fn farewell(ctx: *FiberContext, t: *T) {
+    local c := connect(ctx)
+    defer delete c
+    local one := c.get("/")
+    c.await(one, 0)
+    ctx.sleepFor(50)
+    local start := nowMs()
+    current.stop()
+    while c.step(0) { }
+    expectTrue(t, c.goAway && c.closed)
+    expectTrue(t, nowMs() - start < 3000)
+}
+
+fn stopped(t: *T) {
+    local routes := app()
+    local server := new Server(&routes)
+    defer delete server
+    against(t, server, farewell)
+}
+
 /// A connection that says nothing more after its preface is closed, and one that never finishes it too.
 fn idle(ctx: *FiberContext, t: *T) {
     local start := nowMs()
@@ -360,5 +381,6 @@ fn timeouts(t: *T) {
     test(&s, "streams beside each other, resets and shutdown", beside)
     test(&s, "idle and unfinished connections", timeouts)
     test(&s, "reset and header floods", flooded)
+    test(&s, "stop with an idle connection", stopped)
     return suiteRun(&s)
 }
