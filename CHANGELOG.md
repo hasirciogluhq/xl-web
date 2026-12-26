@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0](https://github.com/hasirciogluhq/xl-web/compare/v0.6.0...v0.7.0) (2026-12-26)
+
+
+### Features
+
+* **websocket:** serve WebSocket over HTTP/2, on xl-ws v0.2.0 ([5179c4d](https://github.com/hasirciogluhq/xl-web/commit/5179c4de009fd336cb8233acd46de62611faf389))
+
+
+### Bug Fixes
+
+* **websocket:** bound the time of one message ([e1fd060](https://github.com/hasirciogluhq/xl-web/commit/e1fd06051c4c4bff3d3a658a8db061f8bc1ab6a5))
+
+
+### Performance
+
+* **server:** skip the clock while a connection is idle ([5350a5e](https://github.com/hasirciogluhq/xl-web/commit/5350a5e03b028dfbfd7f911fc70a470175f9c6c3))
+
 ## [0.6.0](https://github.com/hasirciogluhq/xl-web/compare/v0.5.0...v0.6.0) (2026-12-26)
 
 
