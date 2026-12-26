@@ -136,6 +136,12 @@ fn fetches(p: *void) {
         local fixed := fetch(rt, "GET /fixed HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
         expectTrue(t, fixed.contains("Content-Length: 3\r\n"))
         expectTrue(t, fixed.endsWith("\r\n\r\nabc"))
+        local size := 1500000                    // over the 1 MiB a server takes unless `maxBody` says otherwise
+        local large := format("POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", size)
+        large.append(String(size as usize, b'x'))
+        expectTrue(t, fetch(rt, large.asStr()).endsWith("\r\n\r\n1500000"))
+        local over := fetch(rt, "POST /size HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1500001\r\n\r\n")
+        expectTrue(t, over.startsWith("HTTP/1.1 413"))
         fileServer.stop()
     })
     ctx.run()
@@ -146,6 +152,7 @@ fn files(t: *T) {
     expectTrue(t, fsWrite("xl-web-socket.txt", "abcdef"))
     local app := Router()
     app.get("/files/*path", Files("."))
+    app.post("/size", |req: *Request| format("{}", req.body().len as u64))
     app.get("/fixed", |req: *Request| {
         local r := stream("text/plain", move |w: *BodyWriter| {
             w.write("ab")
@@ -158,6 +165,7 @@ fn files(t: *T) {
     server.host = "127.0.0.1"
     server.port = 0
     server.threads = 2
+    server.maxBody = 1500000
     fileServer = &server as usize as *Server
     server.onListen = fn(s: *Server) {
         filePort = s.port
