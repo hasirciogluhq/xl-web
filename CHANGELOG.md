@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0](https://github.com/hasirciogluhq/xl-web/compare/v0.4.0...v0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* the compress and Decompress middleware are removed.
+* Request and Response no longer hold std types. Response headers are xl-http headers, read with header(name). Server.timeoutMs and Server.maxBody moved to Server.limits, and maxConnections is now the total of all threads. An encoded slash stays in the path as %2F. A request body is read with body, read or multipart.
+
+### Features
+
+* drop compress and Decompress, use xl-http v0.3.0 ([8821047](https://github.com/hasirciogluhq/xl-web/commit/8821047c1b303ecb30e5a06d70d09bf541770790))
+* serve HTTP/2, by ALPN h2 and by prior knowledge ([898bbd7](https://github.com/hasirciogluhq/xl-web/commit/898bbd7e9ca7ac43ae6b5040c4b41314d8e8e0b5))
+* serve on xl-http and xl-fiber, with TLS, limits and timeouts ([2cdd162](https://github.com/hasirciogluhq/xl-web/commit/2cdd162ce69cc37c3ad796d5d34c0577ca3ed0df))
+* WebSocket routes on xl-ws ([2fd4750](https://github.com/hasirciogluhq/xl-web/commit/2fd4750d3efd67ff648216f0e527e9d319f8b674))
+
 ## [0.4.0](https://github.com/hasirciogluhq/xl-web/compare/v0.3.0...v0.4.0) (2026-12-26)
 
 
