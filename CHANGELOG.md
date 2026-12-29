@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.2](https://github.com/hasirciogluhq/xl-web/compare/v0.8.1...v0.8.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([3e0b666](https://github.com/hasirciogluhq/xl-web/commit/3e0b66656c6c3c2ae2849085f614030eb10efd5c))
+
 ## [0.8.1](https://github.com/hasirciogluhq/xl-web/compare/v0.8.0...v0.8.1) (2026-12-29)
 
 
