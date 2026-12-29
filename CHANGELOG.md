@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/hasirciogluhq/xl-web/compare/v0.8.0...v0.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use xl-fiber v0.8.1, xl-http v0.6.1 and xl-ws v0.3.1 ([#16](https://github.com/hasirciogluhq/xl-web/issues/16)) ([b0ac512](https://github.com/hasirciogluhq/xl-web/commit/b0ac5123a8a19c10dfeec68ddae0d547827fdb7d))
+
 ## [0.8.0](https://github.com/hasirciogluhq/xl-web/compare/v0.7.0...v0.8.0) (2026-12-26)
 
 
